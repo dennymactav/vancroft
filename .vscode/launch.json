@@ -1,0 +1,20 @@
+{
+    "configurations": [
+        {
+            "name": "Emulator",
+            "request": "launch",
+            "type": "dart",
+            "args": [
+                "--dart-define=IS_PHYSICAL_DEVICE=false"
+            ]
+        },
+        {
+            "name": "Real device",
+            "request": "launch",
+            "type": "dart",
+            "args": [
+                "--dart-define=IS_PHYSICAL_DEVICE=true"
+            ]
+        }
+    ]
+}

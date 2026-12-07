@@ -1,0 +1,1329 @@
+import 'dart:convert';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
+import 'dart:math' as math;
+import 'package:flutter/services.dart';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:vancroft/loginScreen.dart';
+import 'package:vancroft/screens/chat.dart';
+import 'package:vancroft/screens/findLawyer.dart';
+import 'package:vancroft/utilities/appClient.dart';
+import 'package:vancroft/utilities/formatCurrency.dart';
+import 'package:vancroft/utilities/serverClock.dart';
+import 'package:vancroft/utilities/shared_pref.dart';
+
+class PaymentScreen extends StatelessWidget {
+  final String? price;
+  Map<dynamic, dynamic>? lawyerData;
+
+  PaymentScreen({super.key, this.price, this.lawyerData});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        fontFamily: 'Roboto',
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF3B4CCA)),
+        scaffoldBackgroundColor: const Color(0xFF12142B),
+      ),
+      home: CheckoutScreen(price: price, lawyer: lawyerData),
+    );
+  }
+}
+
+final ApiClient _api = ApiClient();
+
+class CheckoutScreen extends StatefulWidget {
+  String? price;
+  Map<dynamic, dynamic>? lawyer;
+  CheckoutScreen({super.key, this.price, this.lawyer});
+
+  @override
+  State<CheckoutScreen> createState() => _CheckoutScreenState();
+}
+
+class _CheckoutScreenState extends State<CheckoutScreen> {
+  final _priceController = TextEditingController(text: 'IDR 700,000.00');
+  final _nameController = TextEditingController(text: 'Rina Amelia');
+  final _descController = TextEditingController(text: 'Monthly subscription');
+  final _monthController = TextEditingController(text: '06');
+  final _yearController = TextEditingController(text: '27');
+  String showTime = '';
+  //TimeOfDay? _paymentTime; // empty until the user picks
+  bool _timeError = false;
+  String _selectedPaymentMethod = 'bca';
+  Map<dynamic, dynamic>? user;
+  TimeOfDay? _paymentTime = TimeOfDay.now();
+  static const int _maxAheadMinutes = 120; // 2 hours
+
+  int _toMinutes(TimeOfDay t) => t.hour * 60 + t.minute;
+
+  TimeOfDay _fromMinutes(int m) {
+    final v = m % 1440; // Dart's % is always non-negative
+    return TimeOfDay(hour: v ~/ 60, minute: v % 60);
+  }
+
+  /// Minutes from [now] to [t], wrapping past midnight.
+  int _minutesFrom(TimeOfDay now, TimeOfDay t) =>
+      (_toMinutes(t) - _toMinutes(now)) % 1440;
+
+  bool _isWithinLimit(TimeOfDay now, TimeOfDay t) =>
+      _minutesFrom(now, t) <= _maxAheadMinutes;
+  // --- add to _CheckoutScreenState ---
+  DateTime? _paymentDateTime; // full picked date + time
+  int? _minutesFromNow; // range between _fetchNow() and picked time
+
+  bool _validateTime() {
+    final valid =
+        _paymentTime != null &&
+        _paymentDateTime != null &&
+        _minutesFromNow != null &&
+        _minutesFromNow! > 0;
+
+    setState(() => _timeError = !valid);
+
+    if (!valid) {
+      _showToast(
+        _paymentTime == null
+            ? 'Payment time is required. Please select a time.'
+            : 'Please choose a time later than now.',
+      );
+    }
+    return valid;
+  }
+
+  Future<void> _pickPaymentTime() async {
+    const maxAhead = Duration(hours: 2);
+
+    ServerClock.refreshIfStale(); // background, non-blocking
+
+    final n = ServerClock.now();
+    if (!mounted) return;
+    final now = DateTime(n.year, n.month, n.day, n.hour, n.minute);
+
+    int? initialAhead;
+    if (_paymentTime != null) {
+      for (final dayOffset in [0, 1]) {
+        final c = DateTime(
+          n.year,
+          n.month,
+          n.day + dayOffset,
+          _paymentTime!.hour,
+          _paymentTime!.minute,
+        );
+        if (!c.isBefore(now) && !c.isAfter(now.add(maxAhead))) {
+          initialAhead = c.difference(now).inMinutes;
+          break;
+        }
+      }
+    }
+
+    final picked = await showModalBottomSheet<DateTime>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (_) => WheelTimeSheet(
+        now: now,
+        maxAhead: maxAhead,
+        initialAheadMinutes: initialAhead,
+        pricePerMinute: _pricePerMinute,
+      ),
+    );
+
+    if (picked != null && mounted) {
+      final diffMinutes = picked.difference(now).inMinutes; // <-- the range
+      debugPrint('now=$now picked=$picked -> $diffMinutes min');
+
+      setState(() {
+        _paymentTime = TimeOfDay.fromDateTime(picked);
+        _paymentDateTime = picked;
+        _minutesFromNow = diffMinutes;
+        _timeError = false;
+      });
+    }
+  }
+
+  Future<void> _pickPaymentTime1() async {
+    const teal = Color(0xFF5FD6C2); // header boxes, hand, selected dot
+    const tealDark = Color(0xFF45C4AE); // selected hour/minute box
+    const dialGrey = Color(0xFFEEEEEE); // clock face
+    const textDark = Color(0xDD000000); // numbers, buttons
+    final now = TimeOfDay.now();
+    final maxTime = _fromMinutes(_toMinutes(now) + _maxAheadMinutes);
+
+    var initial = (_paymentTime != null && _isWithinLimit(now, _paymentTime!))
+        ? _paymentTime!
+        : now;
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: _paymentTime ?? TimeOfDay.now(),
+      helpText: 'Select Time',
+      builder: (context, child) {
+        return Theme(
+          data: Theme.of(context).copyWith(
+            useMaterial3: false,
+            colorScheme: Theme.of(context).colorScheme.copyWith(
+              primary: teal,
+              onPrimary: Colors.white,
+              surface: Colors.white,
+              onSurface: textDark,
+            ),
+            timePickerTheme: TimePickerThemeData(
+              backgroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+              helpTextStyle: const TextStyle(
+                color: textDark,
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0,
+              ),
+
+              // Time display (teal)
+              hourMinuteShape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+              hourMinuteColor: WidgetStateColor.resolveWith(
+                (states) =>
+                    states.contains(WidgetState.selected) ? tealDark : teal,
+              ),
+              hourMinuteTextColor: Colors.white,
+              hourMinuteTextStyle: const TextStyle(
+                fontSize: 56,
+                fontWeight: FontWeight.w300,
+              ),
+
+              // Clock dial
+              dialBackgroundColor: dialGrey,
+              dialHandColor: teal,
+              dialTextColor: WidgetStateColor.resolveWith(
+                (states) => states.contains(WidgetState.selected)
+                    ? Colors.white
+                    : textDark,
+              ),
+
+              // Keyboard icon (bottom left)
+              entryModeIconColor: const Color(0xFF616161),
+            ),
+            textButtonTheme: TextButtonThemeData(
+              style: TextButton.styleFrom(foregroundColor: textDark),
+            ),
+          ),
+          child: MediaQuery(
+            data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
+            child: child!,
+          ),
+        );
+      },
+    );
+
+    if (picked != null) {
+      setState(() => _paymentTime = picked);
+    }
+  }
+
+  String get _formattedPaymentTime {
+    // Before picking: live server time. After picking: the picked time.
+    final t = _paymentDateTime ?? ServerClock.now();
+    final h = t.hour.toString().padLeft(2, '0');
+    final m = t.minute.toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  void _showToast(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: Colors.red.shade700,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
+  Widget _buildTimePickerTile() {
+    final isEmpty = _paymentTime == null;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        GestureDetector(
+          onTap: _pickPaymentTime,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF4F5F8),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _timeError ? Colors.red : Colors.transparent,
+                width: 1.2,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.access_time,
+                  color: _timeError
+                      ? Colors.red
+                      : const Color.fromARGB(255, 5, 13, 73),
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _formattedPaymentTime,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                      color: isEmpty
+                          ? const Color.fromARGB(255, 30, 22, 22)
+                          : Colors.black87,
+                    ),
+                  ),
+                ),
+                const Icon(Icons.arrow_drop_down, color: Colors.grey),
+              ],
+            ),
+          ),
+        ),
+        if (_timeError)
+          const Padding(
+            padding: EdgeInsets.only(top: 6, left: 4),
+            child: Text(
+              'Payment time is required',
+              style: TextStyle(color: Colors.red, fontSize: 12),
+            ),
+          ),
+      ],
+    );
+  }
+
+  final List<_PaymentMethod> _paymentMethods = const [
+    _PaymentMethod(id: 'bca', bank: 'Bank BCA', code: 'BCA'),
+    _PaymentMethod(id: 'mandiri', bank: 'Bank Mandiri', code: 'MANDIRI'),
+  ];
+  final Dio _dio = Dio(
+    BaseOptions(
+      baseUrl: '${dotenv.env['API_BASE_URL']}',
+      connectTimeout: const Duration(seconds: 20),
+      receiveTimeout: const Duration(seconds: 20),
+    ),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _loadUserData();
+    initData();
+    //fetchNow();
+  }
+
+  void initData() {
+    setState(() {
+      _nameController.text = "${widget.lawyer!['username']}";
+    });
+    print('user name =${widget.lawyer}');
+  }
+
+  Future<void> _loadUserData() async {
+    final sprefs = SharePreferences();
+    final prefUser = await sprefs.getPrefsUser();
+    // print('lawyeer data ${widget.lawyer}');
+    setState(() {
+      user = Map<dynamic, dynamic>.from(prefUser);
+    });
+  }
+
+  @override
+  void dispose() {
+    _priceController.dispose();
+    _nameController.dispose();
+    _descController.dispose();
+    _monthController.dispose();
+    _yearController.dispose();
+    super.dispose();
+  }
+
+  String _idr(num v) {
+    final s = v.round().toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return 'IDR $buf';
+  }
+
+  double get _pricePerMinute =>
+      double.tryParse('${widget.lawyer?['price'] ?? widget.price}') ?? 0;
+
+  int get _billableMinutes => math.max(0, _minutesFromNow ?? 0);
+
+  int get _subtotal => (_billableMinutes * _pricePerMinute).round();
+
+  String _toSqlTime(TimeOfDay t) =>
+      '${t.hour.toString().padLeft(2, '0')}:'
+      '${t.minute.toString().padLeft(2, '0')}:00';
+
+  Future<void> _submit() async {
+    if (!_validateTime()) return;
+
+    var encoder = const JsonEncoder.withIndent('  ');
+    var total = _minutesFromNow! * int.tryParse('${widget.lawyer?['price']}')!;
+    try {
+      final response = await _api.post('/concriege/concierge-requests', {
+        'lawyer_id': '${widget.lawyer?['id']}',
+        'lawyer_name': '${widget.lawyer?['username']}',
+        'total_cost': '$total',
+        'status': 'paid',
+        'requested_time': _toSqlTime(_paymentTime!),
+        'lawyer_price': '${widget.lawyer!['price']}',
+        'description': '${widget.lawyer?['skill']}',
+        'client_name': '${user?['user']!['name']}',
+        'avatar': '${user?['user']!['avatar']}',
+        'client_id': '${user?['user']!['id']}',
+        'user_id': '${user?['user']!['id']}',
+      });
+      await _submitPayment();
+      print('response submit: ${response.statusCode}');
+
+      if ((response.statusCode == 200 || response.statusCode == 201) &&
+          mounted) {
+        final lawyerId = widget.lawyer?['id'] ?? widget.lawyer?['lawyer_id'];
+        final clientId = user?['user']?['id'] ?? user?['id'];
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => ChatScreen(
+              lawyerId: lawyerId?.toString(),
+              lawyerName: widget.lawyer?['name']?.toString(),
+              data: {
+                ...?widget.lawyer,
+                'id': lawyerId,
+                'lawyer_id': lawyerId,
+                'client_id': clientId,
+                'requested_time': _toSqlTime(_paymentTime!),
+                'request_time': _toSqlTime(_paymentTime!),
+                'name': widget.lawyer?['name'],
+              },
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      print('response submit error: ${e}');
+
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (context) => LoginScreen(lawyerData: widget.lawyer),
+        ),
+      );
+    }
+  }
+
+  Widget _buildSubtotalCard() {
+    final hasTime = _paymentDateTime != null;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF4F5F8),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Subtotal',
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            hasTime
+                ? '$_billableMinutes min × ${_idr(_pricePerMinute)}'
+                : 'Select a payment time to calculate',
+            style: TextStyle(color: Colors.grey[600], fontSize: 12),
+          ),
+          const SizedBox(height: 10),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            child: Text(
+              _idr(_subtotal),
+              key: ValueKey(_subtotal),
+              style: const TextStyle(
+                color: Color(0xFF3B4CCA),
+                fontWeight: FontWeight.w800,
+                fontSize: 24,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _submitPayment() async {
+    final lawyerId = '${widget.lawyer!['id']}';
+    final clientId = '${user?['user']?['id']}';
+    final price = '${widget.lawyer!['price']}';
+
+    String? paymentId;
+
+    // 1) Payment
+    try {
+      final respayment = await _api.post('/payment/insert', {
+        'amount': price,
+        'lawyer_id': lawyerId,
+        'payment_method': _selectedPaymentMethod,
+        'client_id': clientId,
+        'payment_status': 'Completed',
+      });
+
+      paymentId = '${respayment.data['id']}';
+      print('payment id: $paymentId');
+    } on DioException catch (e) {
+      _logDio('payment/insert', e);
+      return; // no payment -> nothing else makes sense
+    }
+
+    // 2) Client case (failure here should not block step 3)
+    try {
+      await _api.post('/client/client-case', {
+        'amount': price,
+        'lawyer_id': lawyerId,
+        'payment_method': _selectedPaymentMethod,
+        'client_id': clientId,
+        'payment_status': 'paid',
+      });
+    } on DioException catch (e) {
+      _logDio('client/client-case', e);
+    }
+
+    // 3) Update lawyer
+    try {
+      final formData = FormData.fromMap({
+        'id': lawyerId,
+        'payment_id': paymentId,
+        'status_payment': 'paid',
+      });
+      final updateLaw = await _api.putForm(
+        '/lawyer/update_lawyer/$lawyerId',
+        formData,
+      );
+      print('update_lawyer: ${updateLaw.data}');
+    } on DioException catch (e) {
+      _logDio('lawyer/update_lawyer', e);
+    }
+  }
+
+  void _logDio(String step, DioException e) {
+    print('[$step] Dio error: ${e.type}');
+    print('[$step] status: ${e.response?.statusCode}');
+    print('[$step] body: ${e.response?.data}');
+    print(
+      '[$step] request: ${e.requestOptions.method} ${e.requestOptions.uri}',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 400),
+            margin: const EdgeInsets.symmetric(vertical: 24),
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(28),
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildHeader(),
+                  const SizedBox(height: 24),
+                  // _buildFieldLabel('Harga', editable: false),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Enter the order amount',
+                    style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  _buildFieldLabel('Harga', editable: false),
+
+                  _buildValueTile(
+                    label: '',
+                    price:
+                        '${CurrencyFormatter.idr.format(widget.lawyer!['price'])}',
+                  ),
+                  const SizedBox(height: 20),
+                  _buildFieldLabel('Nama', editable: false),
+                  const SizedBox(height: 8),
+                  _buildValueTile(label: '', price: widget.lawyer!['username']),
+                  const SizedBox(height: 20),
+                  _buildSubtotalCard(),
+                  const SizedBox(height: 20),
+                  _buildFieldLabel('', editable: false),
+                  const SizedBox(height: 8),
+                  _buildValueTile(
+                    label: 'Sepsialis',
+                    price: widget.lawyer!['skill'],
+                  ),
+                  const SizedBox(height: 20),
+                  const Text(
+                    'Payment Time',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Select the payment time',
+                    style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  _buildTimePickerTile(),
+                  const SizedBox(height: 24),
+                  const Text(
+                    'Select Payment Method',
+                    style: TextStyle(
+                      color: Color(0xFFB08D57),
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  ..._paymentMethods.map(_buildPaymentMethodTile),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 52,
+                    child: ElevatedButton(
+                      onPressed: () {
+                        _submit();
+                        // Navigator.push(
+                        //   context,
+                        //   MaterialPageRoute(
+                        //     builder: (context) =>
+                        //         ChatScreen(data: widget.lawyer),
+                        //   ),
+                        // );
+                      },
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF3B4CCA),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      child: const Text(
+                        'PAY NOW',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.5,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader() {
+    return Row(
+      children: [
+        Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: const Color(0xFF3B4CCA),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: const Icon(Icons.credit_card, color: Colors.white, size: 22),
+        ),
+        const SizedBox(width: 10),
+        const Text(
+          'MyPay',
+          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+        ),
+      ],
+    );
+  }
+
+  num parseAmount(dynamic v) {
+    if (v is num) return v;
+    final cleaned = '$v'.replaceAll(
+      RegExp(r'[^0-9.]'),
+      '',
+    ); // keeps digits and "."
+    return num.tryParse(cleaned) ?? 0;
+  }
+
+  Widget _buildFieldLabel(String label, {required bool editable}) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+        ),
+        if (editable)
+          Row(
+            children: const [
+              // Icon(Icons.edit, size: 14, color: Color(0xFF3B4CCA)),
+              // SizedBox(width: 4),
+              // Text(
+              //   'Edit',
+              //   style: TextStyle(color: Color(0xFF3B4CCA), fontSize: 14),
+              // ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _buildValueTile({String? label, String? price}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        //border: Border.all(color: Colors.grey[300]!),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          if (label != null) ...[
+            Text(
+              label,
+              style: const TextStyle(
+                color: Color(0xFF3B4CCA),
+                fontWeight: FontWeight.bold,
+                fontStyle: FontStyle.italic,
+                fontSize: 14,
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: Text(
+              '${price}',
+              style: const TextStyle(
+                color: Color(0xFF3B4CCA),
+                fontWeight: FontWeight.bold,
+                fontStyle: FontStyle.italic,
+                fontSize: 14,
+              ),
+            ),
+          ),
+          // Expanded(
+          //   child: TextField(
+          //     controller: controller,
+          //     decoration: const InputDecoration(
+          //       border: InputBorder.none,
+          //       isDense: true,
+          //     ),
+          //     style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+          //   ),
+          // ),
+          const Icon(Icons.check_circle, color: Colors.green, size: 20),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSmallField(TextEditingController controller) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF4F5F8),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: TextField(
+        controller: controller,
+        textAlign: TextAlign.center,
+        keyboardType: TextInputType.number,
+        decoration: const InputDecoration(
+          border: InputBorder.none,
+          isDense: true,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPaymentMethodTile(_PaymentMethod method) {
+    final bool selected = _selectedPaymentMethod == method.id;
+    return GestureDetector(
+      onTap: () => setState(() => _selectedPaymentMethod = method.id),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          gradient: selected
+              ? const LinearGradient(
+                  colors: [Color(0xFF3D6FA8), Color(0xFF2C4E7C)],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                )
+              : null,
+          color: selected ? null : const Color(0xFFF4F5F8),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: selected ? Colors.white24 : Colors.white,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      method.code,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: selected ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    method.bank,
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
+                      color: selected ? Colors.white : Colors.black87,
+                    ),
+                  ),
+                  if (selected) ...[
+                    const SizedBox(height: 2),
+                    const Text(
+                      'Selected payment method',
+                      style: TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            Icon(
+              selected
+                  ? Icons.radio_button_checked
+                  : Icons.radio_button_unchecked,
+              color: selected ? Colors.white : Colors.grey,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+const _wInk = Color(0xFF1E2A44); // selected number
+const _wFaded = Color(0xFFC5C9D0); // neighbouring numbers
+const _wMuted = Color(0xFF6B7280); // secondary text
+const _wChip = Color(0xFFF1F2F4); // chip background
+const _wLine = Color(0xFFE3E5E9); // outlines
+const _wAccent = Color(0xFF00C8FF); // selected chip outline
+
+/// One hour on the wheel and the minutes that are allowed inside it.
+class _HourSlot {
+  const _HourSlot(this.start, this.minMinute, this.maxMinute);
+  final DateTime start; // e.g. 14:00
+  final int minMinute; // first allowed minute in this hour
+  final int maxMinute; // last allowed minute in this hour
+}
+
+class WheelTimeSheet extends StatefulWidget {
+  const WheelTimeSheet({
+    super.key,
+    required this.now,
+    required this.maxAhead,
+    this.initialAheadMinutes,
+    this.pricePerMinute = 0,
+    this.title = 'Select Time',
+  });
+
+  final DateTime now;
+  final Duration maxAhead;
+  final int? initialAheadMinutes; // minutes after "now"
+  final double pricePerMinute;
+  final String title;
+
+  @override
+  State<WheelTimeSheet> createState() => _WheelTimeSheetState();
+}
+
+class _WheelTimeSheetState extends State<WheelTimeSheet> {
+  static const double _itemExtent = 76;
+
+  late final DateTime _end;
+  late final List<_HourSlot> _slots;
+
+  late int _hourIndex;
+  late int _minute;
+  int _minuteGen = 0; // changes whenever the minute wheel must be rebuilt
+
+  late final FixedExtentScrollController _hourCtrl;
+  late FixedExtentScrollController _minuteCtrl;
+
+  int get _maxMin => widget.maxAhead.inMinutes;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = widget.now;
+    _end = now.add(widget.maxAhead);
+
+    // Build the list of hours that touch the window, with the allowed
+    // minutes for each (first hour starts at now, last hour ends at _end).
+    final first = DateTime(now.year, now.month, now.day, now.hour);
+    final last = DateTime(_end.year, _end.month, _end.day, _end.hour);
+    _slots = [];
+    for (
+      var h = first;
+      !h.isAfter(last);
+      h = DateTime(h.year, h.month, h.day, h.hour + 1)
+    ) {
+      _slots.add(
+        _HourSlot(h, h == first ? now.minute : 0, h == last ? _end.minute : 59),
+      );
+    }
+
+    final ahead = (widget.initialAheadMinutes ?? 0).clamp(0, _maxMin).toInt();
+    final t = now.add(Duration(minutes: ahead));
+    _hourIndex = _slotIndexFor(t);
+    _minute = t.minute;
+
+    _hourCtrl = FixedExtentScrollController(initialItem: _hourIndex);
+    _minuteCtrl = FixedExtentScrollController(
+      initialItem: _minute - _slots[_hourIndex].minMinute,
+    );
+  }
+
+  @override
+  void dispose() {
+    _hourCtrl.dispose();
+    _minuteCtrl.dispose();
+    super.dispose();
+  }
+
+  // ---- helpers -------------------------------------------------------------
+
+  String _two(int v) => v.toString().padLeft(2, '0');
+  String _hhmm(DateTime t) => '${_two(t.hour)}:${_two(t.minute)}';
+
+  int _slotIndexFor(DateTime t) {
+    final key = DateTime(t.year, t.month, t.day, t.hour);
+    final i = _slots.indexWhere((s) => s.start == key);
+    return i < 0 ? 0 : i;
+  }
+
+  DateTime get _selected {
+    final s = _slots[_hourIndex].start;
+    return DateTime(s.year, s.month, s.day, s.hour, _minute);
+  }
+
+  int get _ahead => _selected.difference(widget.now).inMinutes;
+
+  String _chipLabel(int m) {
+    if (m == 0) return 'Now';
+    if (m < 60) return 'In $m min';
+    if (m == 60) return 'In an hour';
+    return m % 60 == 0 ? 'In ${m ~/ 60} hours' : 'In $m min';
+  }
+
+  // ---- wheel logic ---------------------------------------------------------
+
+  /// The minute wheel has a different range per hour, so it is rebuilt
+  /// (new key + new controller) every time the hour changes.
+  void _replaceMinuteController(int initialItem) {
+    final old = _minuteCtrl;
+    _minuteCtrl = FixedExtentScrollController(initialItem: initialItem);
+    _minuteGen++;
+    WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+  }
+
+  void _onHourChanged(int i) {
+    if (i == _hourIndex) return;
+    final slot = _slots[i];
+    final m = _minute.clamp(slot.minMinute, slot.maxMinute).toInt();
+    _replaceMinuteController(m - slot.minMinute);
+    HapticFeedback.selectionClick();
+    setState(() {
+      _hourIndex = i;
+      _minute = m;
+    });
+  }
+
+  void _onMinuteChanged(int i) {
+    final m = _slots[_hourIndex].minMinute + i;
+    if (m == _minute) return;
+    HapticFeedback.selectionClick();
+    setState(() => _minute = m);
+  }
+
+  /// Quick-pick chips ("Now", "In an hour", ...)
+  void _jumpTo(int ahead) {
+    final t = widget.now.add(Duration(minutes: ahead));
+    final idx = _slotIndexFor(t);
+    final slot = _slots[idx];
+    final m = t.minute.clamp(slot.minMinute, slot.maxMinute).toInt();
+    _replaceMinuteController(m - slot.minMinute);
+    setState(() {
+      _hourIndex = idx;
+      _minute = m;
+    });
+    if (_hourCtrl.hasClients) _hourCtrl.jumpToItem(idx);
+  }
+
+  // ---- UI ------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    final slot = _slots[_hourIndex];
+    final minuteCount = slot.maxMinute - slot.minMinute + 1;
+
+    final offsets = [0, 30, 60, 120].where((o) => o <= _maxMin).toList();
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Drag handle
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFD9DCE1),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 22),
+
+            // Title + allowed window
+            Text(
+              widget.title,
+              style: const TextStyle(
+                color: Colors.black,
+                fontSize: 22,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Available from ${_hhmm(widget.now)} to ${_hhmm(_end)}',
+              style: const TextStyle(color: _wMuted, fontSize: 12),
+            ),
+            const SizedBox(height: 18),
+
+            // Quick-pick chips
+            SizedBox(
+              height: 46,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: offsets.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 10),
+                itemBuilder: (_, i) {
+                  final o = offsets[i];
+                  final selected = _ahead == o;
+                  return GestureDetector(
+                    onTap: () => _jumpTo(o),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      decoration: BoxDecoration(
+                        color: selected ? Colors.white : _wChip,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: selected ? _wAccent : Colors.transparent,
+                          width: 1.4,
+                        ),
+                      ),
+                      child: Text(
+                        _chipLabel(o),
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w500,
+                          color: selected ? _wInk : Colors.black87,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 22),
+
+            // Wheel panel
+            ClipRRect(
+              borderRadius: BorderRadius.circular(24),
+              child: Container(
+                height: _itemExtent * 3,
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Color(0xFFEBEDF0),
+                      Color(0xFFFAFBFC),
+                      Color(0xFFEBEDF0),
+                    ],
+                  ),
+                ),
+                child: Stack(
+                  children: [
+                    // Ruler ticks on both edges
+                    const Positioned.fill(
+                      child: CustomPaint(
+                        painter: _WheelRulerPainter(itemExtent: _itemExtent),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 44),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: _wheel(
+                              key: const ValueKey('hours'),
+                              controller: _hourCtrl,
+                              count: _slots.length,
+                              label: (i) => _two(_slots[i].start.hour),
+                              isSelected: (i) => i == _hourIndex,
+                              onChanged: _onHourChanged,
+                            ),
+                          ),
+                          // Colon
+                          SizedBox(
+                            width: 24,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: const [
+                                _Dot(),
+                                SizedBox(height: 14),
+                                _Dot(),
+                              ],
+                            ),
+                          ),
+                          Expanded(
+                            child: _wheel(
+                              key: ValueKey('minutes-$_minuteGen'),
+                              controller: _minuteCtrl,
+                              count: minuteCount,
+                              label: (i) => _two(slot.minMinute + i),
+                              isSelected: (i) => slot.minMinute + i == _minute,
+                              onChanged: _onMinuteChanged,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 22),
+
+            // Cancel / Done
+            Row(
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: SizedBox(
+                    height: 54,
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.pop(context),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: _wMuted,
+                        side: const BorderSide(color: _wLine, width: 1.4),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      child: const Text(
+                        'Cancel',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 3,
+                  child: SizedBox(
+                    height: 54,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Color(0xFF1ADBFF), Color(0xFF00C2F7)],
+                        ),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFF00B4E6)),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x3300C8FF),
+                            blurRadius: 12,
+                            offset: Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: () => Navigator.pop(context, _selected),
+                          child: const Center(
+                            child: Text(
+                              'Done',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _wheel({
+    required Key key,
+    required FixedExtentScrollController controller,
+    required int count,
+    required String Function(int) label,
+    required bool Function(int) isSelected,
+    required ValueChanged<int> onChanged,
+  }) {
+    return ListWheelScrollView.useDelegate(
+      key: key,
+      controller: controller,
+      itemExtent: _itemExtent,
+      diameterRatio: 3.5,
+      perspective: 0.002,
+      physics: const FixedExtentScrollPhysics(),
+      onSelectedItemChanged: onChanged,
+      childDelegate: ListWheelChildBuilderDelegate(
+        childCount: count,
+        builder: (context, i) {
+          final sel = isSelected(i);
+          return Center(
+            child: Text(
+              label(i),
+              style: TextStyle(
+                fontSize: sel ? 48 : 36,
+                fontWeight: FontWeight.w400,
+                color: sel ? _wInk : _wFaded,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _Dot extends StatelessWidget {
+  const _Dot();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 6,
+      height: 6,
+      decoration: const BoxDecoration(
+        color: Color(0xFFA3A8B0),
+        shape: BoxShape.circle,
+      ),
+    );
+  }
+}
+
+/// Ruler-style ticks on the left and right edge of the wheel panel:
+/// long lines at the three visible rows, short ticks in between.
+class _WheelRulerPainter extends CustomPainter {
+  const _WheelRulerPainter({required this.itemExtent});
+
+  final double itemExtent;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final cy = size.height / 2;
+    final major = Paint()
+      ..color = const Color(0xFFB9BEC7)
+      ..strokeWidth = 1.5;
+    final minor = Paint()
+      ..color = const Color(0xFFD3D6DC)
+      ..strokeWidth = 1;
+
+    for (var j = -8; j <= 8; j++) {
+      final y = cy + j * itemExtent / 8;
+      final isMajor = j % 8 == 0;
+      final len = isMajor ? 30.0 : 12.0;
+      final paint = isMajor ? major : minor;
+      canvas.drawLine(Offset(0, y), Offset(len, y), paint);
+      canvas.drawLine(
+        Offset(size.width - len, y),
+        Offset(size.width, y),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WheelRulerPainter old) => old.itemExtent != itemExtent;
+}
+
+class _PaymentMethod {
+  final String id;
+  final String bank;
+  final String code;
+
+  const _PaymentMethod({
+    required this.id,
+    required this.bank,
+    required this.code,
+  });
+}
