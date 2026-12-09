@@ -59,12 +59,44 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   Map<dynamic, dynamic>? user;
   TimeOfDay? _paymentTime = TimeOfDay.now();
   static const int _maxAheadMinutes = 120; // 2 hours
-
+  static const int _maxDaysAhead = 30;
   int _toMinutes(TimeOfDay t) => t.hour * 60 + t.minute;
 
   TimeOfDay _fromMinutes(int m) {
     final v = m % 1440; // Dart's % is always non-negative
     return TimeOfDay(hour: v ~/ 60, minute: v % 60);
+  }
+
+  bool _dateError = false;
+
+  /// Date is mandatory only when the lawyer is explicitly offline.
+  /// Handles bool / 0-1 / "true"-"false" values coming from the API.
+  /// Date is mandatory when the lawyer is offline (false) or unknown (null).
+  /// Date is optional only when the lawyer is online (true).
+  bool get _isDateRequired {
+    final v = widget.lawyer?['isOnline'];
+
+    if (v == null) return true; // null -> required
+    if (v is bool) return v == false; // false -> required, true -> optional
+    if (v is num) return v == 0; // 0 -> required, 1 -> optional
+    if (v is String) {
+      final s = v.trim().toLowerCase();
+      return s != 'true' && s != '1'; // only "true"/"1" is optional
+    }
+
+    return true; // any other unexpected type -> required (safe default)
+  }
+
+  bool _validateDate() {
+    if (!_isDateRequired) return true;
+
+    final valid = _paymentDate != null;
+    setState(() => _dateError = !valid);
+
+    if (!valid) {
+      _showToast('Payment date is required. Please select a date.');
+    }
+    return valid;
   }
 
   /// Minutes from [now] to [t], wrapping past midnight.
@@ -78,12 +110,22 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   int? _minutesFromNow; // range between _fetchNow() and picked time
 
   bool _validateTime() {
-    final valid =
+    bool valid;
+
+    valid =
         _paymentTime != null &&
         _paymentDateTime != null &&
         _minutesFromNow != null &&
         _minutesFromNow! > 0;
 
+    if (widget.lawyer!['isOnline'] == false) {
+      valid =
+          _paymentTime != null &&
+          _paymentDateTime != null &&
+          _paymentDate != null &&
+          _minutesFromNow != null &&
+          _minutesFromNow! > 0;
+    }
     setState(() => _timeError = !valid);
 
     if (!valid) {
@@ -97,6 +139,62 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 
   Future<void> _pickPaymentTime() async {
+    const maxAhead = Duration(hours: 2);
+
+    ServerClock.refreshIfStale();
+
+    final n = ServerClock.now();
+    if (!mounted) return;
+    final now = DateTime(n.year, n.month, n.day, n.hour, n.minute);
+    final day = _paymentDate ?? _dateOnly(now); // NEW
+
+    int? initialAhead;
+    if (_paymentTime != null) {
+      for (final dayOffset in [0, 1]) {
+        final c = DateTime(
+          n.year,
+          n.month,
+          n.day + dayOffset,
+          _paymentTime!.hour,
+          _paymentTime!.minute,
+        );
+        if (_dateOnly(c) != day) continue; // NEW
+        if (!c.isBefore(now) && !c.isAfter(now.add(maxAhead))) {
+          initialAhead = c.difference(now).inMinutes;
+          break;
+        }
+      }
+    }
+
+    final picked = await showModalBottomSheet<DateTime>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (_) => WheelTimeSheet(
+        now: now,
+        maxAhead: maxAhead,
+        day: day, // NEW
+        initialAheadMinutes: initialAhead,
+        pricePerMinute: _pricePerMinute,
+      ),
+    );
+
+    if (picked != null && mounted) {
+      final diffMinutes = picked.difference(now).inMinutes;
+      setState(() {
+        _paymentTime = TimeOfDay.fromDateTime(picked);
+        _paymentDateTime = picked;
+        _paymentDate = _dateOnly(picked); // NEW
+        _minutesFromNow = diffMinutes;
+        _timeError = false;
+      });
+    }
+  }
+
+  Future<void> _pickPaymentTime2() async {
     const maxAhead = Duration(hours: 2);
 
     ServerClock.refreshIfStale(); // background, non-blocking
@@ -147,86 +245,6 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         _minutesFromNow = diffMinutes;
         _timeError = false;
       });
-    }
-  }
-
-  Future<void> _pickPaymentTime1() async {
-    const teal = Color(0xFF5FD6C2); // header boxes, hand, selected dot
-    const tealDark = Color(0xFF45C4AE); // selected hour/minute box
-    const dialGrey = Color(0xFFEEEEEE); // clock face
-    const textDark = Color(0xDD000000); // numbers, buttons
-    final now = TimeOfDay.now();
-    final maxTime = _fromMinutes(_toMinutes(now) + _maxAheadMinutes);
-
-    var initial = (_paymentTime != null && _isWithinLimit(now, _paymentTime!))
-        ? _paymentTime!
-        : now;
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: _paymentTime ?? TimeOfDay.now(),
-      helpText: 'Select Time',
-      builder: (context, child) {
-        return Theme(
-          data: Theme.of(context).copyWith(
-            useMaterial3: false,
-            colorScheme: Theme.of(context).colorScheme.copyWith(
-              primary: teal,
-              onPrimary: Colors.white,
-              surface: Colors.white,
-              onSurface: textDark,
-            ),
-            timePickerTheme: TimePickerThemeData(
-              backgroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(4),
-              ),
-              helpTextStyle: const TextStyle(
-                color: textDark,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0,
-              ),
-
-              // Time display (teal)
-              hourMinuteShape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(4),
-              ),
-              hourMinuteColor: WidgetStateColor.resolveWith(
-                (states) =>
-                    states.contains(WidgetState.selected) ? tealDark : teal,
-              ),
-              hourMinuteTextColor: Colors.white,
-              hourMinuteTextStyle: const TextStyle(
-                fontSize: 56,
-                fontWeight: FontWeight.w300,
-              ),
-
-              // Clock dial
-              dialBackgroundColor: dialGrey,
-              dialHandColor: teal,
-              dialTextColor: WidgetStateColor.resolveWith(
-                (states) => states.contains(WidgetState.selected)
-                    ? Colors.white
-                    : textDark,
-              ),
-
-              // Keyboard icon (bottom left)
-              entryModeIconColor: const Color(0xFF616161),
-            ),
-            textButtonTheme: TextButtonThemeData(
-              style: TextButton.styleFrom(foregroundColor: textDark),
-            ),
-          ),
-          child: MediaQuery(
-            data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
-            child: child!,
-          ),
-        );
-      },
-    );
-
-    if (picked != null) {
-      setState(() => _paymentTime = picked);
     }
   }
 
@@ -332,9 +350,66 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     setState(() {
       _nameController.text = "${widget.lawyer!['username']}";
     });
-    print('user name =${widget.lawyer}');
+    print('widget lawyer =${widget.lawyer!['isOnline']}');
   }
 
+  Widget _buildDatePickerTile() {
+    // Offline lawyer: no silent default to "today", the user must choose.
+    final showPlaceholder = _isDateRequired && _paymentDate == null;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        GestureDetector(
+          onTap: _pickPaymentDate,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF4F5F8),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _dateError ? Colors.red : Colors.transparent,
+                width: 1.2,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.calendar_today,
+                  color: _dateError
+                      ? Colors.red
+                      : const Color.fromARGB(255, 5, 13, 73),
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    showPlaceholder ? 'Select date' : _formattedPaymentDate,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                      color: showPlaceholder ? Colors.grey : Colors.black87,
+                    ),
+                  ),
+                ),
+                const Icon(Icons.arrow_drop_down, color: Colors.grey),
+              ],
+            ),
+          ),
+        ),
+        if (_dateError)
+          const Padding(
+            padding: EdgeInsets.only(top: 6, left: 4),
+            child: Text(
+              'Payment date is required',
+              style: TextStyle(color: Colors.red, fontSize: 12),
+            ),
+          ),
+      ],
+    );
+  }
+
+  static const Duration _maxAheadDuration = Duration(minutes: _maxAheadMinutes);
   Future<void> _loadUserData() async {
     final sprefs = SharePreferences();
     final prefUser = await sprefs.getPrefsUser();
@@ -364,6 +439,33 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     return 'IDR $buf';
   }
 
+  DateTime? _paymentDate; // date only (00:00), null until picked
+
+  static const _months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+
+  DateTime _dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
+
+  String get _formattedPaymentDate {
+    final d = _paymentDate ?? ServerClock.now();
+    return '${d.day.toString().padLeft(2, '0')} ${_months[d.month - 1]} ${d.year}';
+  }
+
+  String _toSqlDate(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
   double get _pricePerMinute =>
       double.tryParse('${widget.lawyer?['price'] ?? widget.price}') ?? 0;
 
@@ -375,8 +477,51 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       '${t.hour.toString().padLeft(2, '0')}:'
       '${t.minute.toString().padLeft(2, '0')}:00';
 
+  Future<void> _pickPaymentDate() async {
+    ServerClock.refreshIfStale();
+    final n = ServerClock.now();
+    final today = _dateOnly(n);
+    final lastDay = today.add(const Duration(days: _maxDaysAhead));
+    var initial = _paymentDate ?? today;
+    if (initial.isBefore(today)) initial = today;
+    if (initial.isAfter(lastDay)) initial = lastDay;
+
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: today,
+      lastDate: lastDay,
+      helpText: 'Select Date',
+      builder: (context, child) => Theme(
+        data: Theme.of(context).copyWith(
+          colorScheme: Theme.of(context).colorScheme.copyWith(
+            primary: const Color(0xFF3B4CCA),
+            onPrimary: Colors.white,
+            surface: Colors.white,
+            onSurface: Colors.black87,
+          ),
+        ),
+        child: child!,
+      ),
+    );
+
+    if (picked == null || !mounted) return;
+    final day = _dateOnly(picked);
+
+    setState(() {
+      _paymentDate = day;
+      _dateError = false; //
+      // A time chosen for another day is no longer valid.
+      if (_paymentDateTime != null && _dateOnly(_paymentDateTime!) != day) {
+        _paymentDateTime = null;
+        _minutesFromNow = null;
+      }
+    });
+  }
+
   Future<void> _submit() async {
     if (!_validateTime()) return;
+    if (!_validateDate()) return;
 
     var encoder = const JsonEncoder.withIndent('  ');
     var total = _minutesFromNow! * int.tryParse('${widget.lawyer?['price']}')!;
@@ -577,6 +722,14 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   const SizedBox(height: 20),
                   _buildSubtotalCard(),
                   const SizedBox(height: 20),
+                  Text(
+                    'Select the payment date',
+                    style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  //_buildDatePickerTile(),
+                  const SizedBox(height: 20),
+
                   _buildFieldLabel('', editable: false),
                   const SizedBox(height: 8),
                   _buildValueTile(
@@ -861,6 +1014,7 @@ class WheelTimeSheet extends StatefulWidget {
     required this.now,
     required this.maxAhead,
     this.initialAheadMinutes,
+    this.day,
     this.pricePerMinute = 0,
     this.title = 'Select Time',
   });
@@ -869,6 +1023,7 @@ class WheelTimeSheet extends StatefulWidget {
   final Duration maxAhead;
   final int? initialAheadMinutes; // minutes after "now"
   final double pricePerMinute;
+  final DateTime? day; // NEW
   final String title;
 
   @override
@@ -900,26 +1055,52 @@ class _WheelTimeSheetState extends State<WheelTimeSheet> {
     // minutes for each (first hour starts at now, last hour ends at _end).
     final first = DateTime(now.year, now.month, now.day, now.hour);
     final last = DateTime(_end.year, _end.month, _end.day, _end.hour);
-    _slots = [];
+    final all = <_HourSlot>[];
     for (
       var h = first;
       !h.isAfter(last);
       h = DateTime(h.year, h.month, h.day, h.hour + 1)
     ) {
-      _slots.add(
+      all.add(
         _HourSlot(h, h == first ? now.minute : 0, h == last ? _end.minute : 59),
       );
     }
 
+    final d = widget.day;
+    final filtered = d == null
+        ? all
+        : all
+              .where(
+                (s) =>
+                    s.start.year == d.year &&
+                    s.start.month == d.month &&
+                    s.start.day == d.day,
+              )
+              .toList();
+    _slots = filtered.isEmpty ? all : filtered;
+
     final ahead = (widget.initialAheadMinutes ?? 0).clamp(0, _maxMin).toInt();
     final t = now.add(Duration(minutes: ahead));
     _hourIndex = _slotIndexFor(t);
-    _minute = t.minute;
+    final s0 = _slots[_hourIndex];
+    _minute = t.minute.clamp(s0.minMinute, s0.maxMinute).toInt();
 
     _hourCtrl = FixedExtentScrollController(initialItem: _hourIndex);
     _minuteCtrl = FixedExtentScrollController(
       initialItem: _minute - _slots[_hourIndex].minMinute,
     );
+  }
+
+  bool _hasSlotFor(DateTime t) {
+    final key = DateTime(t.year, t.month, t.day, t.hour);
+    return _slots.any((s) => s.start == key);
+  }
+
+  String get _rangeLabel {
+    final f = _slots.first;
+    final l = _slots.last;
+    return 'Available from ${_two(f.start.hour)}:${_two(f.minMinute)} '
+        'to ${_two(l.start.hour)}:${_two(l.maxMinute)}';
   }
 
   @override

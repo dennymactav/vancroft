@@ -149,7 +149,7 @@ class _FindLawyerScreenState extends State<FindLawyerScreen> {
 
   List<int> _possiblePresenceIds(Map lawyer) {
     final ids = <int>{};
-    for (final key in ['userid', 'user_id', 'userId', 'id', 'lawyer_id']) {
+    for (final key in ['userid', 'id', 'lawyer_id']) {
       final v = lawyer[key];
       print('posible presence $v');
       if (v != null) {

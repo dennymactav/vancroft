@@ -983,7 +983,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
         chat['participantRole'] as String? ?? 'Consultation thread';
     print('title is expired ${chat['request_time']}');
     // --- Expiry validation ---
-    if (_isExpired(chat)) {
+    if (_isExpired(chat) && userData['role'] == 'client') {
       return _buildExpiredTile(
         chat: chat,
         name: participantName,

@@ -936,7 +936,9 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
               ValueListenableBuilder<bool>(
                 valueListenable: _expiredNotifier,
                 builder: (context, expired, _) {
-                  return expired ? _buildExpiredInputBar() : _buildInputBar();
+                  return expired && users['user']['role'] == 'client'
+                      ? _buildExpiredInputBar()
+                      : _buildInputBar();
                 },
               ),
             ],

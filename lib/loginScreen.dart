@@ -62,11 +62,14 @@ class _LoginScreenState extends State<LoginScreen> {
             widget.lawyerData!.isNotEmpty &&
             widget.lawyerData!['payment_id'] == null &&
             response.data['user']['role'] == 'client') {
+          print('redirect null');
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(
-              builder: (context) =>
-                  PaymentScreen(lawyerData: widget.lawyerData),
+              builder: (context) => PaymentScreen(
+                price: widget.lawyerData!['price'],
+                lawyerData: widget.lawyerData,
+              ),
             ),
           );
         } else if (widget.lawyerData != null &&
