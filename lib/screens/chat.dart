@@ -6,114 +6,94 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:vancroft/MainScreen.dart';
 import 'package:vancroft/screens/payment.dart';
-import 'package:vancroft/services.dart/chatService.dart';
 import 'package:vancroft/services.dart/websocket_service.dart';
 import 'package:vancroft/utilities/appClient.dart';
 import 'package:dio/dio.dart' as dio;
 import 'package:vancroft/utilities/serverClock.dart'; // same clock as the chat list
 import 'package:vancroft/utilities/shared_pref.dart';
 
-class ChatScreen extends StatelessWidget {
-  final String? chatId;
-  final String? lawyerId;
-  Map<dynamic, dynamic>? data;
-  final String? lawyerName;
-  final String? lawyerSpecialty;
-  final String? lawyerAvatarUrl;
-  final bool isOnline;
+/// Old name kept so existing navigation code that uses
+/// `ConsultationChatScreen(...)` still compiles.
+typedef ConsultationChatScreen = ChatScreen;
 
-  ChatScreen({
-    super.key,
-    this.chatId,
-    this.lawyerId,
-    this.data,
-    this.lawyerName,
-    this.lawyerSpecialty,
-    this.lawyerAvatarUrl,
-    this.isOnline = true,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return ConsultationChatScreen(
-      chatId: chatId,
-      lawyerId: lawyerId,
-      lawyerName: lawyerName,
-      data: data,
-      lawyerSpecialty: lawyerSpecialty,
-      lawyerAvatarUrl: lawyerAvatarUrl,
-      isOnline: isOnline,
-    );
-  }
-}
-
-class ConsultationChatScreen extends StatefulWidget {
+class ChatScreen extends StatefulWidget {
   final String? chatId;
   final String? lawyerId;
   final String? lawyerName;
   final String? lawyerSpecialty;
   final String? lawyerAvatarUrl;
-  final bool isOnline;
+  final bool isOnline; // kept for compatibility, no longer used for the dot
   final Map<dynamic, dynamic>? data;
 
-  const ConsultationChatScreen({
+  const ChatScreen({
     super.key,
     this.chatId,
     this.lawyerId,
+    this.data,
     this.lawyerName,
     this.lawyerSpecialty,
     this.lawyerAvatarUrl,
-    this.isOnline = true,
-    this.data,
+    this.isOnline = false,
   });
 
   @override
-  State<ConsultationChatScreen> createState() => _ConsultationChatScreenState();
+  State<ChatScreen> createState() => _ChatScreenState();
 }
 
-class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
+class _ChatScreenState extends State<ChatScreen> {
+  // ───────────────────────── Colors ─────────────────────────
   static const Color navy = Color(0xFF16214E);
   static const Color bubbleGrey = Color(0xFFF1F2F6);
   static const Color onlineGreen = Color(0xFF2ECC71);
   static const Color verifiedBlue = Color(0xFF3B82F6);
   static const Color expiredRed = Color(0xFFE53E3E);
   static const Color warnOrange = Color(0xFFED8936);
-  static String _fileBaseUrl = 'http://10.0.2.2:2000';
+
+  // ───────────────────────── State ─────────────────────────
   int lawyer_id = 0;
   int client_id = 0;
+  String lawyer_name = '';
+  String client_name = '';
 
-  final ChatService _chatService = ChatService();
   final ChatWebSocketService _wsService = ChatWebSocketService();
   final TextEditingController _controller = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final ApiClient _api = ApiClient();
+
   List<Map<String, dynamic>> chats = [];
   Map<String, dynamic> users = {};
-  String lawyer_name = '';
-  String client_name = '';
-  StreamSubscription? _wsMessageSub;
-  StreamSubscription? _wsStatusSub;
-  StreamSubscription? _wsPresenceSub;
+
+  // Files staged before the user hits "send"
+  final List<Map<String, dynamic>> _stagedAttachments = [];
+
   int _myUserId = 0;
   String _myRole = 'client';
-  bool _isWsConnected = false;
-  bool _isTargetOnline = false;
-
   String? _activeChatId;
+
   bool _isLoading = false;
   bool _isSending = false;
   bool _isPickingFile = false;
-  bool isLoadingMore = false; // pagination load
-
   String? _errorMessage;
+
   Timer? _pollingTimer;
 
+  // ───────────────────────── Presence state ─────────────────────────
+  StreamSubscription? _wsMessageSub;
+  StreamSubscription? _wsStatusSub;
+  StreamSubscription? _wsPresenceSub;
+
+  bool _isWsConnected = false;
+
+  /// Starts as false: we wait for the server to tell us. We never assume
+  /// the other person is online.
+  bool _isTargetOnline = false;
+  DateTime? _targetLastSeen;
+
   // ───────────────────────── Expiry state ─────────────────────────
-  /// Ticks every second to keep the countdown and expiry state up to date.
   Timer? _expiryTimer;
 
-  /// true once the session is past `request_time`. Only the widgets that
-  /// listen to it rebuild, so the message list is not rebuilt every second.
+  /// true once the session is past `request_time`. Only widgets that listen
+  /// to it rebuild, so the message list is not rebuilt every second.
   final ValueNotifier<bool> _expiredNotifier = ValueNotifier<bool>(false);
 
   /// Time left until expiry (null when the chat has no `request_time`).
@@ -121,11 +101,74 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     null,
   );
 
-  List<Map<dynamic, dynamic>> _messages = [];
-  int currentPage = 1;
-  int pageSize = 3;
-  bool hasMore = true;
-  bool isLoading = false;
+  // ───────────────────────── Lifecycle ─────────────────────────
+  @override
+  void initState() {
+    super.initState();
+    _activeChatId = '${widget.data?['id'] ?? widget.chatId ?? ''}';
+
+    // Evaluate expiry right away so an expired chat opens locked,
+    // then keep re-evaluating every second.
+    ServerClock.refreshIfStale(); // background, non-blocking
+    _evaluateExpiry();
+    _startExpiryTimer();
+
+    _initAndStartRealtime();
+  }
+
+  @override
+  void dispose() {
+    _expiryTimer?.cancel();
+    _expiredNotifier.dispose();
+    _remainingNotifier.dispose();
+    _wsMessageSub?.cancel();
+    _wsStatusSub?.cancel();
+    _wsPresenceSub?.cancel();
+    _wsService.disconnect();
+    _stopRealtimePolling();
+    _controller.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  // ───────────────────────── Helpers ─────────────────────────
+  int toInt(dynamic value) {
+    if (value == null) return 0;
+    if (value is int) return value;
+    if (value is String) return int.tryParse(value) ?? 0;
+    if (value is double) return value.toInt();
+    return 0;
+  }
+
+  bool? _asBool(dynamic v) {
+    if (v == null) return null;
+    if (v is bool) return v;
+    if (v is num) return v != 0;
+    final s = v.toString().toLowerCase().trim();
+    if (s == 'true' || s == '1' || s == 'online') return true;
+    if (s == 'false' || s == '0' || s == 'offline') return false;
+    return null;
+  }
+
+  String _currentTime() {
+    final now = TimeOfDay.now();
+    final hour = now.hourOfPeriod == 0 ? 12 : now.hourOfPeriod;
+    final minute = now.minute.toString().padLeft(2, '0');
+    final period = now.period == DayPeriod.am ? 'AM' : 'PM';
+    return '$hour:$minute $period';
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
 
   int get _resolvedLawyerId {
     if (lawyer_id > 0) return lawyer_id;
@@ -152,25 +195,198 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     return 4;
   }
 
-  @override
-  void initState() {
-    super.initState();
-    _isTargetOnline = widget.isOnline;
-    _activeChatId = ' ${widget.data!['id']}';
+  /// The user ID of the OTHER person in this conversation.
+  /// Uses _myRole (set from the saved user), not users['role'] which is
+  /// usually null.
+  int get _targetUserId =>
+      _myRole == 'lawyer' ? _resolvedClientId : _resolvedLawyerId;
 
-    // Expiry validation: evaluate right away (so an expired chat opens locked),
-    // then keep re-evaluating every second.
-    ServerClock.refreshIfStale(); // background, non-blocking
-    _evaluateExpiry();
-    _startExpiryTimer();
-    print('KEYS: ${widget.data}');
-    print(
-      'request_time = ${widget.data?['request_time']} '
-      '(${widget.data?['request_time']?.runtimeType})',
+  // ───────────────────────── Init ─────────────────────────
+  Future<void> _initAndStartRealtime() async {
+    final sprefs = SharePreferences();
+    final prefUser = await sprefs.getPrefsUser();
+    if (!mounted) return;
+
+    users = Map<String, dynamic>.from(prefUser);
+    final userData = (prefUser['user'] is Map)
+        ? Map<String, dynamic>.from(prefUser['user'])
+        : users;
+    final userRole = userData['role'] ?? prefUser['role'];
+
+    if (userRole == 'lawyer') {
+      setState(() {
+        lawyer_id = toInt(userData['lawyer_id']);
+        lawyer_name = (userData['name'] ?? '').toString();
+        client_id = toInt(widget.data?['client_id'] ?? widget.data?['id']);
+      });
+    } else {
+      setState(() {
+        lawyer_id = toInt(
+          widget.data?['lawyer_id'] ?? widget.data?['id'] ?? widget.lawyerId,
+        );
+        lawyer_name =
+            (widget.data?['name'] ??
+                    widget.data?['lawyer_name'] ??
+                    widget.lawyerName ??
+                    '')
+                .toString();
+        client_name = (userData['name'] ?? '').toString();
+        client_id = toInt(userData['id']);
+      });
+    }
+
+    if (lawyer_id == 0) lawyer_id = _resolvedLawyerId;
+    if (client_id == 0) client_id = _resolvedClientId;
+
+    _myRole = (userRole ?? 'client').toString();
+
+    // Assign the CLASS field (the old code declared a new local variable
+    // here, so the field stayed 0 and the socket connected as user 0).
+    _myUserId = _myRole == 'lawyer'
+        ? toInt(userData['id'] ?? userData['user_id'])
+        : client_id;
+
+    getMessage(refresh: true);
+    _connectWebSocket();
+
+    // Only poll while the session is still alive.
+    if (!_expiredNotifier.value) {
+      _startRealtimePolling();
+    }
+  }
+
+  // ───────────────────────── WebSocket + presence ─────────────────────────
+  Future<void> _connectWebSocket() async {
+    _wsMessageSub?.cancel();
+    _wsStatusSub?.cancel();
+    _wsPresenceSub?.cancel();
+
+    // My own connection state
+    _wsStatusSub = _wsService.connectionStream.listen((connected) {
+      if (!mounted) return;
+      setState(() {
+        _isWsConnected = connected;
+        // If I lost my connection I can't know the other side's state.
+        if (!connected) _isTargetOnline = false;
+      });
+    });
+
+    // Chat messages
+    _wsMessageSub = _wsService.messageStream.listen((data) {
+      if (!mounted) return;
+      _handleIncomingWsMessage(data);
+    });
+
+    // Presence of the OTHER person, from the socket only
+    _wsPresenceSub = _wsService.presenceStream.listen((data) {
+      if (!mounted) return;
+      _handlePresence(data);
+    });
+
+    final token = await getAccessToken();
+
+    _wsService.connect(
+      userId: _myUserId,
+      targetUserId: _targetUserId,
+      clientId: _resolvedClientId,
+      lawyerId: _resolvedLawyerId,
+      chatId: _activeChatId,
+      token: token,
     );
-    print('expiry = ${_expiryOf()}  | now = ${ServerClock.now()}');
+  }
 
-    _initAndStartRealtime();
+  /// Handles a presence event: {user_id, status|is_online|online, last_seen?}
+  void _handlePresence(Map<String, dynamic> data) {
+    final uid = toInt(data['user_id'] ?? data['userId']);
+    if (uid != _targetUserId) return; // not about the other person
+
+    final online =
+        _asBool(data['status']) ??
+        _asBool(data['is_online']) ??
+        _asBool(data['isOnline']) ??
+        _asBool(data['online']);
+    if (online == null) return;
+
+    // Prefer the server's last-seen time (when they actually left).
+    final rawSeen = data['last_seen'] ?? data['lastSeen'];
+    final serverSeen = rawSeen == null
+        ? null
+        : DateTime.tryParse(rawSeen.toString())?.toLocal();
+
+    setState(() {
+      _isTargetOnline = online;
+      if (!online) _targetLastSeen = serverSeen ?? DateTime.now();
+    });
+  }
+
+  String _formatLastSeen(DateTime t) {
+    final now = DateTime.now();
+    final hm =
+        '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+    final sameDay =
+        t.year == now.year && t.month == now.month && t.day == now.day;
+    return sameDay
+        ? 'today $hm'
+        : '${t.day.toString().padLeft(2, '0')}/${t.month.toString().padLeft(2, '0')} $hm';
+  }
+
+  /// Text shown under the name.
+  String get _presenceLabel {
+    if (!_isWsConnected) return 'Connecting...';
+    if (_isTargetOnline) return 'Online';
+    final t = _targetLastSeen;
+    return t == null ? 'Offline' : 'Last seen ${_formatLastSeen(t)}';
+  }
+
+  bool get _showOnlineDot => _isWsConnected && _isTargetOnline;
+
+  void _handleIncomingWsMessage(Map<String, dynamic> data) {
+    final type = data['type'];
+
+    if (type == 'ping' || type == 'pong' || type == 'join') return;
+
+    // Fallback: some servers send presence on the normal message channel.
+    if (type == 'presence') {
+      _handlePresence(data);
+      return;
+    }
+
+    // The server relays a message only to the OTHER participant, so this is a
+    // RECEIVER bubble. _isMine() only returns true here if the message came
+    // from MY OWN other device.
+    final newMsg = Map<String, dynamic>.from(data);
+    newMsg['isMe'] = _isMine(newMsg);
+
+    final bool alreadyExists = chats.any((c) {
+      if (data['id'] != null && c['id'] != null) {
+        return c['id'].toString() == data['id'].toString();
+      }
+      return _isMine(c) == newMsg['isMe'] &&
+          c['message'] == data['message'] &&
+          c['time'] == data['time'];
+    });
+
+    if (!alreadyExists) {
+      setState(() => chats.add(newMsg));
+      _scrollToBottom();
+    }
+  }
+
+  // ───────────────────────── Polling ─────────────────────────
+  void _startRealtimePolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = Timer.periodic(const Duration(seconds: 15), (timer) {
+      if (!mounted || _expiredNotifier.value) {
+        timer.cancel();
+        return;
+      }
+      getMessage(refresh: false, silent: true);
+    });
+  }
+
+  void _stopRealtimePolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = null;
   }
 
   // ───────────────────────── Expiry validation ─────────────────────────
@@ -197,11 +413,8 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
   }
 
   /// Reads `request_time` from the chat row passed in from the chat list.
-  /// Same parsing rules as ChatListScreen._expiryOf so both screens agree.
   DateTime? _expiryOf() {
     final raw = widget.data?['request_time'] ?? widget.data?['requested_time'];
-    // print('expiry raw ${widget.data?['requested_time']}');
-    // print('widget ${widget.data}');
     if (raw == null) return null;
 
     if (raw is DateTime) return raw;
@@ -222,14 +435,6 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     }
 
     return null;
-  }
-
-  /// true when the current server time is past request_time
-  /// (same check as ChatListScreen._isExpired).
-  bool get _isExpired {
-    final expiry = _expiryOf();
-    if (expiry == null) return false;
-    return ServerClock.now().isAfter(expiry);
   }
 
   /// Re-checks the clock. Returns true if the chat is expired.
@@ -275,10 +480,9 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     _expiryTimer?.cancel();
     _expiryTimer = null;
 
-    // Nothing new can arrive in an expired chat, so stop background polling.
     _stopRealtimePolling();
 
-    // Drop anything the user had staged but not sent, and close the keyboard.
+    // Drop anything staged but not sent, and close the keyboard.
     _stagedAttachments.clear();
     FocusManager.instance.primaryFocus?.unfocus();
   }
@@ -308,82 +512,12 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     return '${s}s left';
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-
-  int toInt(dynamic value) {
-    if (value == null) return 0;
-    if (value is int) return value;
-    if (value is String) return int.tryParse(value) ?? 0;
-    if (value is double) return value.toInt();
-    return 0;
-  }
-
-  Future<void> _initAndStartRealtime() async {
-    final SharePreferences sprefs = SharePreferences();
-    final prefUser = await sprefs.getPrefsUser();
-    int _myUserId = 0;
-    const encoder = JsonEncoder.withIndent('  '); // 2 spaces
-    String prettyJson = encoder.convert(widget.data);
-    // if (mounted) {
-    users = Map<String, dynamic>.from(prefUser);
-    final userData = (prefUser['user'] is Map)
-        ? Map<String, dynamic>.from(prefUser['user'])
-        : users;
-    final userRole = userData['role'] ?? prefUser['role'];
-    String prettyuser = encoder.convert(userData);
-
-    print('user data ${prettyuser}');
-
-    if (userRole == 'lawyer') {
-      setState(() {
-        lawyer_id = toInt(userData['lawyer_id']);
-        lawyer_name = (userData['name'] ?? '').toString();
-        client_id = toInt(widget.data?['client_id'] ?? widget.data?['id']);
-      });
-    } else {
-      setState(() {
-        lawyer_id = toInt(
-          widget.data?['lawyer_id'] ?? widget.data?['id'] ?? widget.lawyerId,
-        );
-        lawyer_name =
-            (widget.data?['name'] ??
-                    widget.data?['lawyer_name'] ??
-                    widget.lawyerName ??
-                    '')
-                .toString();
-        client_name = userData['name'] ?? '';
-
-        client_id = toInt(userData['id']);
-      });
-    }
-
-    if (lawyer_id == 0) lawyer_id = _resolvedLawyerId;
-    if (client_id == 0) client_id = _resolvedClientId;
-    _myRole = (userRole ?? 'client').toString();
-    _myUserId = _myRole == 'lawyer'
-        ? toInt(userData['id'] ?? userData['user_id'])
-        : client_id;
-    // }
-    getMessage(refresh: true);
-    _connectWebSocket();
-
-    // Only poll while the session is still alive.
-    if (!_expiredNotifier.value) {
-      _startRealtimePolling();
-    }
-  }
-
-  /// The user ID of the OTHER person in this conversation.
-  int get _targetUserId {
-    final _myRole = (users['role'] ?? 'client').toString();
-    return _myRole == 'lawyer' ? _resolvedClientId : _resolvedLawyerId;
-  }
+  // ───────────────────────── Messages ─────────────────────────
 
   /// true  -> SENDER bubble   (right side, navy)
   /// false -> RECEIVER bubble (left side, grey)
   bool _isMine(Map m, [Map<String, dynamic> parsed = const {}]) {
-    // 1) Who wrote it, by role. Every message carries its sender's role:
-    //    inside the item itself, on the row, or inside client_message.
+    // 1) Who wrote it, by role.
     final role =
         (parsed['role'] ??
                 m['role'] ??
@@ -400,135 +534,11 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     return m['isMe'] == true;
   }
 
-  void _connectWebSocket() async {
-    _wsMessageSub?.cancel();
-    _wsStatusSub?.cancel();
-    _wsPresenceSub?.cancel();
-
-    // Retrieve the JWT so the server can authenticate the socket.
-    final token = await getAccessToken();
-
-    _wsService.connect(
-      userId: _myUserId,
-      targetUserId: _targetUserId,
-      clientId: _resolvedClientId,
-      lawyerId: _resolvedLawyerId,
-      chatId: _activeChatId,
-      token: token,
-    );
-
-    _wsStatusSub = _wsService.connectionStream.listen((connected) {
-      if (!mounted) return;
-      setState(() {
-        _isWsConnected = connected;
-      });
-    });
-
-    _wsMessageSub = _wsService.messageStream.listen((data) {
-      if (!mounted) return;
-      _handleIncomingWsMessage(data);
-    });
-
-    // Listen for the OTHER person's online/offline presence changes
-    _wsPresenceSub = _wsService.presenceStream.listen((data) {
-      if (!mounted) return;
-      final userId = int.tryParse(data['user_id']?.toString() ?? '');
-      if (userId == _targetUserId) {
-        setState(() {
-          _isTargetOnline = data['status'] == 'online';
-        });
-      }
-    });
-  }
-
-  void _handleIncomingWsMessage(Map<String, dynamic> data) {
-    if (data['type'] == 'ping' ||
-        data['type'] == 'pong' ||
-        data['type'] == 'join') {
-      return;
-    }
-
-    // The server relays a message only to the OTHER participant, so this is a
-    // RECEIVER bubble (left side, grey). _isMine() only returns true here if
-    // the message came from MY OWN other device (same sender_id / role).
-    final newMsg = Map<String, dynamic>.from(data);
-    newMsg['isMe'] = _isMine(newMsg);
-
-    final bool alreadyExists = chats.any((c) {
-      // Same database id -> same message
-      if (data['id'] != null && c['id'] != null) {
-        return c['id'].toString() == data['id'].toString();
-      }
-      // No ids: same text + same minute + same SIDE. (The side check matters:
-      // without it, the other person replying "ok" in the same minute as your
-      // own "ok" would be dropped as a duplicate.)
-      return _isMine(c) == newMsg['isMe'] &&
-          c['message'] == data['message'] &&
-          c['time'] == data['time'];
-    });
-
-    if (!alreadyExists) {
-      setState(() => chats.add(newMsg));
-      _scrollToBottom();
-    }
-  }
-
-  void _startRealtimePolling() {
-    _pollingTimer?.cancel();
-    _pollingTimer = Timer.periodic(const Duration(seconds: 3), (timer) {
-      if (!mounted || _expiredNotifier.value) {
-        timer.cancel();
-        return;
-      }
-      // Background sync
-      getMessage(refresh: false, silent: true);
-    });
-  }
-
-  void _stopRealtimePolling() {
-    _pollingTimer?.cancel();
-    _pollingTimer = null;
-  }
-
-  @override
-  void dispose() {
-    _expiryTimer?.cancel();
-    _expiredNotifier.dispose();
-    _remainingNotifier.dispose();
-    _wsMessageSub?.cancel();
-    _wsStatusSub?.cancel();
-    _wsPresenceSub?.cancel();
-    _wsService.disconnect();
-    _stopRealtimePolling();
-    _controller.dispose();
-    _scrollController.dispose();
-    super.dispose();
-  }
-
-  String _resolveFileUrl(String path) {
-    // Same logic Dio uses: .env on a real device or release build,
-    // 10.0.2.2 / localhost on an emulator in debug
-    final base = Uri.parse(ApiClient.resolveBaseUrl());
-
-    if (path.startsWith('http://') || path.startsWith('https://')) {
-      // Keep the path, but swap in the current host and port. This fixes URLs
-      // saved with localhost, 10.0.2.2 or an old LAN IP.
-      final u = Uri.parse(path);
-      return u
-          .replace(scheme: base.scheme, host: base.host, port: base.port)
-          .toString();
-    }
-
-    final clean = path.startsWith('/') ? path.substring(1) : path;
-    return '${base.origin}/$clean';
-  }
-
-  void getMessage({bool refresh = true, bool silent = false}) async {
+  Future<void> getMessage({bool refresh = true, bool silent = false}) async {
     if (refresh && !silent) {
       setState(() {
-        isLoading = true;
-        currentPage = 1;
-        hasMore = true;
+        _isLoading = true;
+        _errorMessage = null;
         chats = [];
       });
     }
@@ -536,14 +546,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     try {
       final currentLawyerId = lawyer_id > 0 ? lawyer_id : _resolvedLawyerId;
       final currentClientId = client_id > 0 ? client_id : _resolvedClientId;
-      if (currentLawyerId == 0 || currentClientId == 0) {
-        if (!silent) {
-          print(
-            'Skipping getMessage: invalid lawyer_id ($currentLawyerId) or client_id ($currentClientId)',
-          );
-        }
-        return;
-      }
+      if (currentLawyerId == 0 || currentClientId == 0) return;
 
       final response = await _api.post('/chatList/messages', {
         'lawyer_id': currentLawyerId,
@@ -552,10 +555,6 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
         'page_size': 50,
       });
       if (!mounted) return;
-      var encoder = JsonEncoder.withIndent('  ');
-      final prettyJson = encoder.convert(response.data);
-
-      print('msg ${prettyJson}');
 
       if (response.statusCode == 200 && response.data != null) {
         final rows = (response.data as List?) ?? [];
@@ -572,10 +571,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
 
         if (hasChanges) {
           final previousCount = chats.length;
-          setState(() {
-            chats = newChat;
-            isLoading = false;
-          });
+          setState(() => chats = newChat);
 
           if (newChat.length > previousCount || refresh) {
             _scrollToBottom();
@@ -583,61 +579,20 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
         }
       }
     } catch (e) {
-      if (!silent) {
-        print('error fetching messages: $e');
+      if (!silent && mounted) {
+        setState(() => _errorMessage = e.toString());
       }
     } finally {
       if (mounted && !silent) {
-        setState(() {
-          isLoading = false;
-        });
+        setState(() => _isLoading = false);
       }
     }
-  }
-
-  Future<void> getChat() async {
-    print('get chat law $lawyer_name');
-    print('get chat client $client_name ');
-    final room = await _chatService.createOrTouchChat(
-      lawyer_id: _resolvedLawyerId,
-      client_id: _resolvedClientId,
-      lawyerName: lawyer_name,
-      clientName: client_name,
-    );
-    //  _activeChatId = room.id;
-  }
-
-  Future<void> _fetchMessages({
-    bool showLoading = false,
-    bool silent = false,
-  }) async {
-    getMessage(refresh: showLoading, silent: silent);
-  }
-
-  String _currentTime() {
-    final now = TimeOfDay.now();
-    final hour = now.hourOfPeriod == 0 ? 12 : now.hourOfPeriod;
-    final minute = now.minute.toString().padLeft(2, '0');
-    final period = now.period == DayPeriod.am ? 'AM' : 'PM';
-    return '$hour:$minute $period';
-  }
-
-  void _scrollToBottom() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 250),
-          curve: Curves.easeOut,
-        );
-      }
-    });
   }
 
   Future<void> _pickAndAttachFile() async {
     if (_isPickingFile || _isSending) return;
 
-    // Expiry validation: don't even open the picker for an expired chat.
+    // Don't even open the picker for an expired chat.
     if (_blockIfExpired()) return;
 
     setState(() => _isPickingFile = true);
@@ -646,9 +601,10 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
       final files = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['pdf', 'doc', 'docx', 'png', 'jpg', 'jpeg'],
-        allowMultiple: true, // lets the user select several files at once
+        allowMultiple: true,
       );
       if (files?.files.isEmpty ?? true) return;
+
       final picked = <Map<String, dynamic>>[];
       for (final file in files!.files) {
         if (file.path == null) continue;
@@ -658,7 +614,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
       setState(() => _stagedAttachments.addAll(picked));
 
       if (mounted) setState(() => _isPickingFile = false);
-      await _sendTextMessage(); // shows the image bubble instantly, then uploads
+      await _sendTextMessage(); // shows the bubble instantly, then uploads
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -670,15 +626,11 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     }
   }
 
-  // Files staged before the user hits "send"
-  final List<Map<String, dynamic>> _stagedAttachments = [];
-
   Future<void> _sendTextMessage() async {
     final text = _controller.text.trim();
     if ((text.isEmpty && _stagedAttachments.isEmpty) || _isSending) return;
 
-    // Expiry validation: the user can pick a file or type for a while, so the
-    // session may have expired since the screen was opened. Check again here.
+    // The session may have expired since the screen was opened.
     if (_blockIfExpired()) {
       if (mounted) setState(() => _stagedAttachments.clear());
       return;
@@ -699,29 +651,19 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
               ? attachmentsToSend.last['path'] as String
               : '');
 
-    Map<dynamic, dynamic> msgObject = {};
-    msgObject['text'] = latestText;
-    msgObject['lawyer_id'] = lawyer_id;
-    msgObject['lawyer_name'] = lawyer_name;
-    msgObject['client_id'] = client_id;
-    msgObject['client_name'] = client_name;
-    msgObject['role'] = _myRole;
-    msgObject['isMe'] = true;
-
-    // ── SENDER bubble (right side, navy) ──────────────────────────────
+    // ── SENDER bubble (right side, navy) ──
     final tempMsg = <String, dynamic>{
       'last_message': latestText,
       'message': text,
       'client_message': text,
-      'attachments':
-          attachmentsToSend // local images, shown instantly
-              .map((a) => {'path': a['path'], 'name': a['name']})
-              .toList(),
+      'attachments': attachmentsToSend
+          .map((a) => {'path': a['path'], 'name': a['name']})
+          .toList(),
       'lawyer_id': lawyer_id,
       'lawyer_name': lawyer_name,
       'client_id': client_id,
       'client_name': client_name,
-      'role': _myRole, // _isMine() reads this
+      'role': _myRole,
       'sender_id': _myUserId,
       'time': _currentTime(),
       'isMe': true,
@@ -744,9 +686,11 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
         );
       }
 
+      final chatIdValue = '${widget.data?['id'] ?? _activeChatId ?? ''}';
+
       final formData = dio.FormData.fromMap({
-        'chat_id': _activeChatId ?? 27,
-        'chatId': '${widget.data!['id']}',
+        'chat_id': _activeChatId ?? chatIdValue,
+        'chatId': chatIdValue,
         'client_id': client_id,
         'lawyer_id': lawyer_id,
         'lawyer_name': lawyer_name,
@@ -767,20 +711,19 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
         if (fileParts.isNotEmpty) 'documents': fileParts,
       });
 
-      // Errors are no longer swallowed: the outer catch removes the temp bubble
-      final res = await _api.postForm('/chatList/upload', formData);
-      print('UPLOAD RESPONSE: ${res.data}');
+      // Errors are not swallowed: the catch below removes the temp bubble
+      await _api.postForm('/chatList/upload', formData);
 
       tempMsg['pending'] = false;
 
       final wsText = text.isNotEmpty
           ? text
           : '📎 ${attachmentsToSend.isNotEmpty ? attachmentsToSend.last['name'] : ''}';
+
       _wsService.sendMessage({
         'chat_id': _activeChatId,
+        'chatId': chatIdValue,
         'lawyer_id': lawyer_id,
-        'chatId': '${widget.data!['id']}',
-
         'client_id': client_id,
         'role': _myRole,
         'message': wsText,
@@ -789,10 +732,8 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
         'timestamp': DateTime.now().toUtc().toIso8601String(),
       });
 
-      getMessage(
-        refresh: false,
-        silent: true,
-      ); // replaces temp with the saved row
+      // Replaces the temp bubble with the saved row
+      getMessage(refresh: false, silent: true);
     } catch (e) {
       if (mounted) {
         setState(() => chats.remove(tempMsg));
@@ -811,16 +752,185 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     }
   }
 
-  String _formatFileSize(int? bytes) {
-    if (bytes == null) return '';
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  String _resolveFileUrl(String path) {
+    final base = Uri.parse(ApiClient.resolveBaseUrl());
+
+    if (path.startsWith('http://') || path.startsWith('https://')) {
+      // Keep the path, swap in the current host and port. This fixes URLs
+      // saved with localhost, 10.0.2.2 or an old LAN IP.
+      final u = Uri.parse(path);
+      return u
+          .replace(scheme: base.scheme, host: base.host, port: base.port)
+          .toString();
+    }
+
+    final clean = path.startsWith('/') ? path.substring(1) : path;
+    return '${base.origin}/$clean';
   }
 
+  // ───────────────────────── Message parsing ─────────────────────────
+
+  /// Extracts the `role` value from a stringified Dart-map or JSON.
+  String? _extractRoleFromField(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is Map) return raw['role']?.toString();
+
+    final s = raw.toString();
+
+    try {
+      final decoded = json.decode(s);
+      if (decoded is List && decoded.isNotEmpty) {
+        return _extractRoleFromField(decoded.last);
+      }
+      if (decoded is Map) return decoded['role']?.toString();
+      if (decoded is String) {
+        final match = RegExp(
+          r'role:\s*([^,{}]+?)(?=,\s*\w+:|\})',
+        ).firstMatch(decoded);
+        return match?.group(1)?.trim();
+      }
+    } catch (_) {}
+
+    final match = RegExp(r'role:\s*([^,{}]+?)(?=,\s*\w+:|\})').firstMatch(s);
+    return match?.group(1)?.trim();
+  }
+
+  /// Parses a single message item: a Map, a JSON string, or a
+  /// Dart-map-style string like `{text: hi, role: client, isMe: true}`.
+  Map<String, dynamic> _parseLooseItem(dynamic raw) {
+    if (raw == null) return {};
+    if (raw is Map) return Map<String, dynamic>.from(raw);
+
+    final s = raw.toString().trim();
+    if (s.isEmpty) return {};
+
+    try {
+      final decoded = json.decode(s);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      if (decoded is String) return _parseLooseItem(decoded);
+    } catch (_) {}
+
+    if (s.startsWith('{') && s.endsWith('}')) {
+      final Map<String, dynamic> map = {};
+      final matches = RegExp(
+        r'(\w+):\s*([^,{}]+?)(?=,\s*\w+:|\})',
+      ).allMatches(s);
+      for (final m in matches) {
+        map[m.group(1)!.trim()] = m.group(2)!.trim();
+      }
+      return map;
+    }
+
+    return {'text': s};
+  }
+
+  String _extractLatestText(dynamic raw) {
+    if (raw == null) return '';
+
+    if (raw is Map) return raw['text']?.toString() ?? '';
+
+    if (raw is List) {
+      for (final item in raw.reversed) {
+        final t = _extractLatestText(item);
+        if (t.trim().isNotEmpty) return t;
+      }
+      return '';
+    }
+
+    if (raw is String) {
+      final s = raw.trim();
+      if (s.isEmpty) return '';
+
+      try {
+        return _extractLatestText(json.decode(s));
+      } catch (_) {}
+
+      final matches = RegExp(r'text:\s*([^,{}]+?)(?=,\s*\w+:|\})')
+          .allMatches(s)
+          .map((m) => m.group(1)!.trim())
+          .where((t) => t.isNotEmpty)
+          .toList();
+
+      if (matches.isNotEmpty) return matches.last;
+
+      if (!s.startsWith('{') && !s.startsWith('[')) return s;
+
+      return '';
+    }
+
+    return raw.toString();
+  }
+
+  List<dynamic> _flattenMessages(dynamic raw) {
+    if (raw == null) return [];
+
+    dynamic data = raw;
+
+    if (data is String) {
+      final trimmed = data.trim();
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+          data = jsonDecode(trimmed);
+        } catch (_) {
+          return [data];
+        }
+      } else {
+        return [data];
+      }
+    }
+
+    if (data is List) {
+      final result = <dynamic>[];
+      for (final el in data) {
+        result.addAll(_flattenMessages(el));
+      }
+      return result;
+    }
+
+    return [data];
+  }
+
+  bool _isImage(String? path) {
+    if (path == null || path.trim().isEmpty) return false;
+    final clean = path.split('?').first.toLowerCase();
+    return clean.endsWith('.png') ||
+        clean.endsWith('.jpg') ||
+        clean.endsWith('.jpeg') ||
+        clean.endsWith('.gif') ||
+        clean.endsWith('.webp') ||
+        clean.endsWith('.bmp');
+  }
+
+  bool _isLocalDevicePath(String s) {
+    final p = s.trim();
+    return p.startsWith('/data/') ||
+        p.startsWith('/storage/') ||
+        p.startsWith('file://') ||
+        p.contains('/cache/file_picker/');
+  }
+
+  bool _isFileItem(Map p) => p['fileUrl'] != null || p['file_url'] != null;
+
+  void _onPayPressed() {
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(
+        builder: (context) => PaymentScreen(lawyerData: widget.data),
+      ),
+    );
+  }
+
+  // ───────────────────────── Build ─────────────────────────
   @override
   Widget build(BuildContext context) {
-    final lawyerName = widget.lawyerName ?? ' ${widget.data!['full_name']}';
+    final lawyerName =
+        widget.lawyerName ??
+        (widget.data?['full_name'] ??
+                widget.data?['name'] ??
+                widget.data?['lawyer_name'] ??
+                '')
+            .toString()
+            .trim();
     final lawyerSpecialty = widget.lawyerSpecialty ?? 'Family Law Attorney';
     final avatarUrl = widget.lawyerAvatarUrl ?? '';
 
@@ -843,19 +953,16 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
               _buildAppBar(),
 
               // Contact header: swapped for the expired tile when the session
-              // expires. Listens to _expiredNotifier, so it also swaps live
-              // when the timer runs out, not only when the screen opens.
+              // expires, live, when the timer runs out.
               ValueListenableBuilder<bool>(
                 valueListenable: _expiredNotifier,
                 builder: (context, expired, _) {
-                  final name = "${widget.lawyerName}";
-
                   if (expired) {
                     return Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         _buildExpiredTile(
-                          name: name,
+                          name: lawyerName,
                           avatar: avatarUrl,
                           lastMessage: _extractLatestText(
                             widget.data?['last_message'],
@@ -867,20 +974,24 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
                     );
                   }
 
-                  return _buildContactHeader(name, lawyerSpecialty, avatarUrl);
+                  return _buildContactHeader(
+                    lawyerName,
+                    lawyerSpecialty,
+                    avatarUrl,
+                  );
                 },
               ),
 
               // Orange countdown banner (last 2 minutes only)
               _buildExpiryBanner(),
 
-              //show chat
+              // Messages
               Expanded(
                 child: _isLoading
                     ? const Center(
                         child: CircularProgressIndicator(color: navy),
                       )
-                    : _errorMessage != null && _messages.isEmpty
+                    : _errorMessage != null && chats.isEmpty
                     ? Center(
                         child: Padding(
                           padding: const EdgeInsets.all(24),
@@ -900,8 +1011,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
                               ),
                               const SizedBox(height: 12),
                               ElevatedButton(
-                                onPressed: () =>
-                                    _fetchMessages(showLoading: true),
+                                onPressed: () => getMessage(refresh: true),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: navy,
                                 ),
@@ -922,11 +1032,9 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
                         ),
                         itemCount: chats.length,
                         itemBuilder: (context, index) {
-                          final m = chats[index];
-
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 14),
-                            child: _buildBubble(m),
+                            child: _buildBubble(chats[index]),
                           );
                         },
                       ),
@@ -936,7 +1044,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
               ValueListenableBuilder<bool>(
                 valueListenable: _expiredNotifier,
                 builder: (context, expired, _) {
-                  return expired && users['user']['role'] == 'client'
+                  return expired && _myRole == 'client'
                       ? _buildExpiredInputBar()
                       : _buildInputBar();
                 },
@@ -981,14 +1089,14 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
           ),
           IconButton(
             icon: const Icon(Icons.refresh, color: Colors.white70),
-            onPressed: () => _fetchMessages(showLoading: true),
+            onPressed: () => getMessage(refresh: true),
           ),
         ],
       ),
     );
   }
 
-  // ---------- Contact header (white card, active session) ----------
+  // ---------- Contact header (active session) ----------
   Widget _buildContactHeader(String name, String specialty, String avatarUrl) {
     final hasAvatar = avatarUrl.isNotEmpty;
 
@@ -1018,7 +1126,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
                   width: 12,
                   height: 12,
                   decoration: BoxDecoration(
-                    color: _isTargetOnline ? onlineGreen : Colors.grey,
+                    color: _showOnlineDot ? onlineGreen : Colors.grey,
                     shape: BoxShape.circle,
                     border: Border.all(color: Colors.white, width: 2),
                   ),
@@ -1060,16 +1168,19 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
                       width: 7,
                       height: 7,
                       decoration: BoxDecoration(
-                        color: _isTargetOnline ? onlineGreen : Colors.grey,
+                        color: _showOnlineDot ? onlineGreen : Colors.grey,
                         shape: BoxShape.circle,
                       ),
                     ),
                     const SizedBox(width: 5),
-                    Text(
-                      _isTargetOnline ? 'Online' : 'Offline',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: _isTargetOnline ? onlineGreen : Colors.black54,
+                    Flexible(
+                      child: Text(
+                        _presenceLabel, // Connecting... / Online / Last seen ...
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: _showOnlineDot ? onlineGreen : Colors.black54,
+                        ),
                       ),
                     ),
                   ],
@@ -1082,8 +1193,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     );
   }
 
-  // ---------- Expired tile (replaces the contact header when expired) ----------
-  /// Same look as ChatListScreen._buildExpiredTile.
+  // ---------- Expired tile (replaces the contact header) ----------
   Widget _buildExpiredTile({
     required String name,
     required String avatar,
@@ -1152,10 +1262,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     );
   }
 
-  // ---------- Expiry banner (under the contact header) ----------
-  /// Hidden while there is plenty of time, and hidden once expired (the
-  /// expired tile and the locked input bar already say so). Turns orange in
-  /// the last 2 minutes with a live countdown.
+  // ---------- Expiry banner (last 2 minutes) ----------
   Widget _buildExpiryBanner() {
     return ValueListenableBuilder<bool>(
       valueListenable: _expiredNotifier,
@@ -1209,116 +1316,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     );
   }
 
-  // ---------- Chat bubble ----------
-  /// Extracts the `role` value from a stringified Dart-map inside
-  /// `last_message` or `client_message`, e.g.
-  /// `"{text: hi, role: client, isMe: true}"`.
-  String? _extractRoleFromField(dynamic raw) {
-    if (raw == null) return null;
-    if (raw is Map) return raw['role']?.toString();
-
-    final s = raw.toString();
-
-    // Try JSON decode first (backend sometimes wraps in JSON array)
-    try {
-      final decoded = json.decode(s);
-      if (decoded is List && decoded.isNotEmpty) {
-        return _extractRoleFromField(decoded.last);
-      }
-      if (decoded is Map) return decoded['role']?.toString();
-      if (decoded is String) {
-        // Try regex on the inner string
-        final match = RegExp(
-          r'role:\s*([^,{}]+?)(?=,\s*\w+:|\})',
-        ).firstMatch(decoded);
-        return match?.group(1)?.trim();
-      }
-    } catch (_) {}
-
-    // Regex for Dart-map-style strings: `{..., role: client, ...}`
-    final match = RegExp(r'role:\s*([^,{}]+?)(?=,\s*\w+:|\})').firstMatch(s);
-    return match?.group(1)?.trim();
-  }
-
-  /// Parses a single message item — could already be a Map, a JSON string,
-  /// or a Dart-map-style string like `{text: hi, role: client, isMe: true}`.
-  Map<String, dynamic> _parseLooseItem(dynamic raw) {
-    if (raw == null) return {};
-    if (raw is Map) return Map<String, dynamic>.from(raw);
-
-    final s = raw.toString().trim();
-    if (s.isEmpty) return {};
-
-    // Try real JSON first
-    try {
-      final decoded = json.decode(s);
-      if (decoded is Map) return Map<String, dynamic>.from(decoded);
-      if (decoded is String) return _parseLooseItem(decoded);
-    } catch (_) {}
-
-    // Dart-map-style string: {text: hi, lawyer_id: 55, role: client, isMe: true}
-    if (s.startsWith('{') && s.endsWith('}')) {
-      final Map<String, dynamic> map = {};
-      final matches = RegExp(
-        r'(\w+):\s*([^,{}]+?)(?=,\s*\w+:|\})',
-      ).allMatches(s);
-      for (final m in matches) {
-        map[m.group(1)!.trim()] = m.group(2)!.trim();
-      }
-      return map;
-    }
-
-    // Plain text, no wrapper at all
-    return {'text': s};
-  }
-
-  Widget _fileBubble(String path, Color bg, Color fg, BorderRadius radius) {
-    final name = path.split('?').first.split(RegExp(r'[\\/]')).last;
-    return Container(
-      constraints: BoxConstraints(
-        maxWidth: MediaQuery.of(context).size.width * 0.75,
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(color: bg, borderRadius: radius),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.insert_drive_file, color: fg, size: 20),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              name,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: fg, fontSize: 14),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  bool _isImage(String? path) {
-    if (path == null || path.trim().isEmpty) return false;
-    final clean = path.split('?').first.toLowerCase();
-    return clean.endsWith('.png') ||
-        clean.endsWith('.jpg') ||
-        clean.endsWith('.jpeg') ||
-        clean.endsWith('.gif') ||
-        clean.endsWith('.webp') ||
-        clean.endsWith('.bmp');
-  }
-
-  bool _isLocalDevicePath(String s) {
-    final p = s.trim();
-    return p.startsWith('/data/') ||
-        p.startsWith('/storage/') ||
-        p.startsWith('file://') ||
-        p.contains('/cache/file_picker/');
-  }
-
-  bool _isFileItem(Map p) => p['fileUrl'] != null || p['file_url'] != null;
-
-  // ---------- Payment banner (shown when the session has expired) ----------
+  // ---------- Payment banner (expired session) ----------
   Widget _buildPaymentBanner() {
     return Container(
       width: double.infinity,
@@ -1376,23 +1374,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     );
   }
 
-  void _onPayPressed() {
-    print('widget lawyer data chat ${widget.data}');
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(
-        builder: (context) => PaymentScreen(lawyerData: widget.data),
-      ),
-    );
-    // TODO: open your payment flow, e.g.
-    // Navigator.push(context, MaterialPageRoute(
-    //   builder: (_) => PaymentScreen(
-    //     chatId: widget.data!['id'],
-    //     lawyerId: _resolvedLawyerId,
-    //   ),
-    // ));
-  }
-
+  // ---------- Chat bubble ----------
   Widget _buildBubble(Map<dynamic, dynamic> m) {
     final dynamic rawContent =
         m['last_message'] ??
@@ -1405,7 +1387,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
       rawContent,
     ).map((e) => _parseLooseItem(e)).toList();
 
-    // Images just picked on THIS device (optimistic bubble, before the server row)
+    // Files just picked on THIS device (optimistic bubble)
     final List<String> localAttachments = [];
     if (m['attachments'] is List) {
       for (final a in m['attachments']) {
@@ -1460,7 +1442,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     final List<Widget> bubbles = [];
     bool lastIsMe = _isMine(m);
 
-    // ---- local optimistic images ----
+    // ---- local optimistic files ----
     for (final path in localAttachments) {
       final isMe = _isMine(m);
       lastIsMe = isMe;
@@ -1487,7 +1469,7 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
       final bool isMe = role != null ? role == _myRole : _isMine(m, parsed);
       final radius = radiusFor(isMe);
 
-      // A) uploaded file: {"fileUrl": "...", "fileName": "...", "fileType": "image/jpeg"}
+      // A) uploaded file
       if (_isFileItem(parsed)) {
         final url = (parsed['fileUrl'] ?? parsed['file_url']).toString();
         final looksImage =
@@ -1514,8 +1496,8 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
       final String text = (parsed['text']?.toString() ?? '').trim();
       if (text.isEmpty) continue;
 
-      // Old rows saved the picker path as text. It is dead after clear data / uninstall,
-      // and the real image is the fileUrl entry, so skip it.
+      // Old rows saved the picker path as text. It is dead after clear data
+      // or uninstall, and the real file is the fileUrl entry, so skip it.
       if (_isLocalDevicePath(text)) continue;
 
       lastIsMe = isMe;
@@ -1565,95 +1547,13 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     );
   }
 
-  String _extractLatestText(dynamic raw) {
-    if (raw == null) return '';
-
-    if (raw is Map) {
-      return raw['text']?.toString() ?? '';
-    }
-
-    if (raw is List) {
-      // walk backwards, return the latest non-empty text found
-      for (final item in raw.reversed) {
-        final t = _extractLatestText(item);
-        if (t.trim().isNotEmpty) return t;
-      }
-      return '';
-    }
-
-    if (raw is String) {
-      final s = raw.trim();
-      if (s.isEmpty) return '';
-
-      // 1) Try real JSON first, in case some rows are actually valid
-      try {
-        return _extractLatestText(json.decode(s));
-      } catch (_) {
-        // not JSON — fall through to the messy-format handling below
-      }
-
-      // 2) Pull every `text: value` occurrence out of the Dart-map-string,
-      //    even if it's nested inside other malformed maps/lists.
-      final matches = RegExp(r'text:\s*([^,{}]+?)(?=,\s*\w+:|\})')
-          .allMatches(s)
-          .map((m) => m.group(1)!.trim())
-          .where((t) => t.isNotEmpty)
-          .toList();
-
-      if (matches.isNotEmpty) {
-        return matches.last; // most recent "text:" wins
-      }
-
-      // 3) No wrapper at all — it's just a plain message like "halo jammes"
-      if (!s.startsWith('{') && !s.startsWith('[')) {
-        return s;
-      }
-
-      return '';
-    }
-
-    return raw.toString();
-  }
-
-  List<dynamic> _flattenMessages(dynamic raw) {
-    if (raw == null) return [];
-
-    dynamic data = raw;
-
-    // Backend sometimes returns this as a JSON-encoded string — decode if so
-    if (data is String) {
-      final trimmed = data.trim();
-      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-        try {
-          data = jsonDecode(trimmed);
-        } catch (_) {
-          return [data]; // it really was just plain text
-        }
-      } else {
-        return [data];
-      }
-    }
-
-    if (data is List) {
-      final result = <dynamic>[];
-      for (final el in data) {
-        result.addAll(_flattenMessages(el)); // handles nested arrays too
-      }
-      return result;
-    }
-
-    return [data]; // single Map or String
-  }
-
-  // --- extracted helpers ---
-
   Widget _textBubble(
     String text,
     Color bubbleColor,
     Color textColor,
     BorderRadius radius,
   ) {
-    var tex = _extractLatestText(text);
+    final tex = _extractLatestText(text);
     return Container(
       constraints: BoxConstraints(
         maxWidth: MediaQuery.of(context).size.width * 0.75,
@@ -1667,7 +1567,32 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
     );
   }
 
-  Widget _imageBubble(String filePath, BorderRadius radius, {String? fileUrl}) {
+  Widget _fileBubble(String path, Color bg, Color fg, BorderRadius radius) {
+    final name = path.split('?').first.split(RegExp(r'[\\/]')).last;
+    return Container(
+      constraints: BoxConstraints(
+        maxWidth: MediaQuery.of(context).size.width * 0.75,
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(color: bg, borderRadius: radius),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.insert_drive_file, color: fg, size: 20),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              name,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: fg, fontSize: 14),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _imageBubble(String filePath, BorderRadius radius) {
     final bool isHttp = filePath.startsWith('http');
     final localFile = File(filePath);
     final bool isLocal = !isHttp && localFile.existsSync();
@@ -1702,7 +1627,6 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
                   );
                 },
                 errorBuilder: (context, error, stackTrace) {
-                  print('error building image $error ($resolved)');
                   return Container(
                     width: 160,
                     height: 160,
@@ -1788,8 +1712,6 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
   }
 
   // ---------- Input bar (expired session) ----------
-  /// Replaces the input bar once the session has expired: no text field, no
-  /// attach button, no send button, so nothing can be entered.
   Widget _buildExpiredInputBar() {
     return Container(
       width: double.infinity,
@@ -1798,9 +1720,9 @@ class _ConsultationChatScreenState extends State<ConsultationChatScreen> {
         color: Color(0xFFF7F8FA),
         border: Border(top: BorderSide(color: Color(0xFFECECEC))),
       ),
-      child: Row(
+      child: const Row(
         mainAxisAlignment: MainAxisAlignment.center,
-        children: const [
+        children: [
           Icon(Icons.lock_outline, size: 18, color: Colors.black45),
           SizedBox(width: 8),
           Flexible(
