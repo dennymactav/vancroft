@@ -40,7 +40,8 @@ final ApiClient _api = ApiClient();
 class CheckoutScreen extends StatefulWidget {
   String? price;
   Map<dynamic, dynamic>? lawyer;
-  CheckoutScreen({super.key, this.price, this.lawyer});
+  String? type_entry;
+  CheckoutScreen({super.key, this.price, this.lawyer, this.type_entry});
 
   @override
   State<CheckoutScreen> createState() => _CheckoutScreenState();
@@ -68,6 +69,60 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 
   bool _dateError = false;
+  dynamic get _lawyer_id => widget.lawyer?['lawyer_id'] ?? widget.lawyer?['id'];
+
+  Future<void> _showDurationSheet() async {
+    ServerClock.refreshIfStale();
+    final n = ServerClock.now();
+    final now = DateTime(n.year, n.month, n.day, n.hour, n.minute);
+
+    PickerOption opt(
+      String id,
+      String title,
+      int min,
+      IconData icon, {
+      String? badge,
+    }) {
+      return PickerOption(
+        id: id,
+        title: title,
+        icon: icon,
+        badge: badge,
+        chip: '$min min',
+        detail: 'Starts right away',
+        price: min * _pricePerMinute,
+      );
+    }
+
+    final options = [
+      opt('30', 'Quick Consultation', 30, Icons.bolt, badge: 'CEPAAAT'),
+      opt('60', 'Standard Consultation', 60, Icons.schedule),
+      opt('120', 'Extended Consultation', 120, Icons.hourglass_bottom),
+    ].where((o) => int.parse(o.id) <= _maxAheadMinutes).toList();
+
+    final picked = await showOptionSheet(
+      context,
+      options: options,
+      formatPrice: _idr,
+      initialId: _minutesFromNow != null ? '$_minutesFromNow' : null,
+      onVoucherTap: () {
+        // TODO: open voucher screen
+      },
+    );
+
+    if (picked == null || !mounted) return;
+
+    final minutes = int.parse(picked.id);
+    final end = now.add(Duration(minutes: minutes));
+
+    setState(() {
+      _minutesFromNow = minutes;
+      _paymentDateTime = end;
+      _paymentTime = TimeOfDay.fromDateTime(end);
+      _paymentDate = _dateOnly(end);
+      _timeError = false;
+    });
+  }
 
   /// Date is mandatory only when the lawyer is explicitly offline.
   /// Handles bool / 0-1 / "true"-"false" values coming from the API.
@@ -467,7 +522,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
   double get _pricePerMinute =>
-      double.tryParse('${widget.lawyer?['price'] ?? widget.price}') ?? 0;
+      double.tryParse(
+        '${widget.lawyer?['price'] ?? widget.lawyer?['lawyer_price']}',
+      ) ??
+      0;
 
   int get _billableMinutes => math.max(0, _minutesFromNow ?? 0);
 
@@ -525,13 +583,21 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
     var encoder = const JsonEncoder.withIndent('  ');
     var total = _minutesFromNow! * int.tryParse('${widget.lawyer?['price']}')!;
+    final lawyerName =
+        (widget.lawyer?['username'] ??
+                widget.lawyer?['name'] ??
+                widget.lawyer?['lawyer_name'] ??
+                '')
+            .toString()
+            .trim();
     try {
       final response = await _api.post('/concriege/concierge-requests', {
         'lawyer_id': '${widget.lawyer?['id']}',
-        'lawyer_name': '${widget.lawyer?['username']}',
+        'lawyer_name': lawyerName,
         'total_cost': '$total',
         'status': 'paid',
         'requested_time': _toSqlTime(_paymentTime!),
+        'requested_date': _toSqlDate(_paymentDate!),
         'lawyer_price': '${widget.lawyer!['price']}',
         'description': '${widget.lawyer?['skill']}',
         'client_name': '${user?['user']!['name']}',
@@ -544,18 +610,18 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
       if ((response.statusCode == 200 || response.statusCode == 201) &&
           mounted) {
-        final lawyerId = widget.lawyer?['id'] ?? widget.lawyer?['lawyer_id'];
+        final lawyer_id = widget.lawyer?['id'] ?? widget.lawyer?['lawyer_id'];
         final clientId = user?['user']?['id'] ?? user?['id'];
         Navigator.push(
           context,
           MaterialPageRoute(
             builder: (context) => ChatScreen(
-              lawyerId: lawyerId?.toString(),
+              lawyer_id: lawyer_id?.toString(),
               lawyerName: widget.lawyer?['name']?.toString(),
               data: {
                 ...?widget.lawyer,
-                'id': lawyerId,
-                'lawyer_id': lawyerId,
+                'id': lawyer_id,
+                'lawyer_id': lawyer_id,
                 'client_id': clientId,
                 'requested_time': _toSqlTime(_paymentTime!),
                 'request_time': _toSqlTime(_paymentTime!),
@@ -580,49 +646,53 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   Widget _buildSubtotalCard() {
     final hasTime = _paymentDateTime != null;
 
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF4F5F8),
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            'Subtotal',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            hasTime
-                ? '$_billableMinutes min × ${_idr(_pricePerMinute)}'
-                : 'Select a payment time to calculate',
-            style: TextStyle(color: Colors.grey[600], fontSize: 12),
-          ),
-          const SizedBox(height: 10),
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 200),
-            child: Text(
-              _idr(_subtotal),
-              key: ValueKey(_subtotal),
-              style: const TextStyle(
-                color: Color(0xFF3B4CCA),
-                fontWeight: FontWeight.w800,
-                fontSize: 24,
+    return InkWell(
+      onTap: _showDurationSheet,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF4F5F8),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Subtotal',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              hasTime
+                  ? '$_billableMinutes min × ${_idr(_pricePerMinute)}'
+                  : 'Select a payment time to calculate',
+              style: TextStyle(color: Colors.grey[600], fontSize: 12),
+            ),
+            const SizedBox(height: 10),
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              child: Text(
+                _idr(_subtotal),
+                key: ValueKey(_subtotal),
+                style: const TextStyle(
+                  color: Color(0xFF3B4CCA),
+                  fontWeight: FontWeight.w800,
+                  fontSize: 24,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
   Future<void> _submitPayment() async {
-    final lawyerId = '${widget.lawyer!['id']}';
+    final lawyer_id = '${widget.lawyer!['id']}';
     final clientId = '${user?['user']?['id']}';
-    final price = '${widget.lawyer!['price']}';
+    final price =
+        '${widget.lawyer!['price'] ?? widget.lawyer!['lawyer_price']}';
 
     String? paymentId;
 
@@ -630,7 +700,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     try {
       final respayment = await _api.post('/payment/insert', {
         'amount': price,
-        'lawyer_id': lawyerId,
+        'lawyer_id': lawyer_id,
         'payment_method': _selectedPaymentMethod,
         'client_id': clientId,
         'payment_status': 'Completed',
@@ -647,7 +717,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     try {
       await _api.post('/client/client-case', {
         'amount': price,
-        'lawyer_id': lawyerId,
+        'lawyer_id': lawyer_id,
         'payment_method': _selectedPaymentMethod,
         'client_id': clientId,
         'payment_status': 'paid',
@@ -659,12 +729,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     // 3) Update lawyer
     try {
       final formData = FormData.fromMap({
-        'id': lawyerId,
+        'id': lawyer_id,
         'payment_id': paymentId,
         'status_payment': 'paid',
       });
       final updateLaw = await _api.putForm(
-        '/lawyer/update_lawyer/$lawyerId',
+        '/lawyer/update_lawyer/$lawyer_id',
         formData,
       );
       print('update_lawyer: ${updateLaw.data}');
@@ -684,6 +754,13 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final lawyerName =
+        (widget.lawyer?['username'] ??
+                widget.lawyer?['name'] ??
+                widget.lawyer?['lawyer_name'] ??
+                '')
+            .toString()
+            .trim();
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -713,12 +790,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   _buildValueTile(
                     label: '',
                     price:
-                        '${CurrencyFormatter.idr.format(widget.lawyer!['price'])}',
+                        '${CurrencyFormatter.idr.format(widget.lawyer!['price'] ?? widget.lawyer!['lawyer_price'])}',
                   ),
                   const SizedBox(height: 20),
                   _buildFieldLabel('Nama', editable: false),
                   const SizedBox(height: 8),
-                  _buildValueTile(label: '', price: widget.lawyer!['username']),
+                  _buildValueTile(label: '', price: lawyerName),
                   const SizedBox(height: 20),
                   _buildSubtotalCard(),
                   const SizedBox(height: 20),
@@ -1507,4 +1584,310 @@ class _PaymentMethod {
     required this.bank,
     required this.code,
   });
+}
+
+const _gGreen = Color(0xFF00880C);
+const _gGreenBg = Color(0xFFE6F7E6);
+const _gBorder = Color(0xFFE0E0E0);
+
+class PickerOption {
+  const PickerOption({
+    required this.id,
+    required this.title,
+    required this.price,
+    required this.icon,
+    this.oldPrice,
+    this.badge,
+    this.detail,
+    this.chip,
+  });
+
+  final String id;
+  final String title;
+  final num price;
+  final num? oldPrice;
+  final IconData icon;
+  final String? badge;
+  final String? detail;
+  final String? chip;
+}
+
+Future<PickerOption?> showOptionSheet(
+  BuildContext context, {
+  required List<PickerOption> options,
+  required String Function(num) formatPrice,
+  String? initialId,
+  String buttonText = 'Lanjut',
+  String voucherTitle = 'Cek voucher yang tersedia di sini',
+  String voucherSubtitle = 'Pakai voucher biar makin hemat.',
+  VoidCallback? onVoucherTap,
+}) {
+  return showModalBottomSheet<PickerOption>(
+    context: context,
+    backgroundColor: Colors.white,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (_) => OptionSheet(
+      options: options,
+      formatPrice: formatPrice,
+      initialId: initialId,
+      buttonText: buttonText,
+      voucherTitle: voucherTitle,
+      voucherSubtitle: voucherSubtitle,
+      onVoucherTap: onVoucherTap,
+    ),
+  );
+}
+
+class OptionSheet extends StatefulWidget {
+  const OptionSheet({
+    super.key,
+    required this.options,
+    required this.formatPrice,
+    required this.buttonText,
+    required this.voucherTitle,
+    required this.voucherSubtitle,
+    this.initialId,
+    this.onVoucherTap,
+  });
+
+  final List<PickerOption> options;
+  final String Function(num) formatPrice;
+  final String? initialId;
+  final String buttonText;
+  final String voucherTitle;
+  final String voucherSubtitle;
+  final VoidCallback? onVoucherTap;
+
+  @override
+  State<OptionSheet> createState() => _OptionSheetState();
+}
+
+class _OptionSheetState extends State<OptionSheet> {
+  late String _selectedId;
+
+  @override
+  void initState() {
+    super.initState();
+    final ids = widget.options.map((o) => o.id).toSet();
+    _selectedId = (widget.initialId != null && ids.contains(widget.initialId))
+        ? widget.initialId!
+        : widget.options.first.id;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = widget.options.firstWhere((o) => o.id == _selectedId);
+
+    return SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            margin: const EdgeInsets.only(top: 10, bottom: 14),
+            width: 36,
+            height: 4,
+            decoration: BoxDecoration(
+              color: Colors.grey.shade300,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          Flexible(
+            child: ListView.separated(
+              shrinkWrap: true,
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              itemCount: widget.options.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 12),
+              itemBuilder: (_, i) {
+                final o = widget.options[i];
+                return _optionCard(o, o.id == _selectedId);
+              },
+            ),
+          ),
+          const Divider(height: 1),
+          InkWell(
+            onTap: widget.onVoucherTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
+                children: [
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF9E9E9E),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.percent,
+                      size: 16,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.voucherTitle,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 15,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          widget.voucherSubtitle,
+                          style: TextStyle(
+                            color: Colors.grey[700],
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(Icons.chevron_right, color: Colors.black87),
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: SizedBox(
+              width: double.infinity,
+              height: 54,
+              child: ElevatedButton(
+                onPressed: () => Navigator.pop(context, selected),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _gGreen,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  shape: const StadiumBorder(),
+                ),
+                child: Text(
+                  widget.buttonText,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _optionCard(PickerOption o, bool isSelected) {
+    return GestureDetector(
+      onTap: () => setState(() => _selectedId = o.id),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: isSelected ? _gGreenBg : Colors.white,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: isSelected ? _gGreen : _gBorder,
+            width: isSelected ? 1.8 : 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            SizedBox(width: 56, child: Icon(o.icon, size: 40, color: _gGreen)),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    o.title,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 16,
+                    ),
+                  ),
+                  if (o.badge != null) ...[
+                    const SizedBox(height: 4),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE53E3E),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        o.badge!,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w900,
+                          fontStyle: FontStyle.italic,
+                          letterSpacing: 1,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (o.chip != null) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: _gBorder),
+                      ),
+                      child: Text(
+                        o.chip!,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                  if (o.detail != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      o.detail!,
+                      style: TextStyle(color: Colors.grey[700], fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  widget.formatPrice(o.price),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 15,
+                  ),
+                ),
+                if (o.oldPrice != null)
+                  Text(
+                    widget.formatPrice(o.oldPrice!),
+                    style: TextStyle(
+                      color: Colors.grey[600],
+                      fontSize: 12,
+                      decoration: TextDecoration.lineThrough,
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

@@ -71,7 +71,7 @@ class ChatRoom {
         }
       }
     } else {
-      pId = (json['clientId'] ?? json['lawyerId'] ?? json['userId'] ?? '')
+      pId = (json['clientId'] ?? json['lawyer_id'] ?? json['userId'] ?? '')
           .toString();
       pName =
           json['name'] ?? json['lawyerName'] ?? json['title'] ?? 'Consultation';

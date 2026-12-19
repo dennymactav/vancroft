@@ -527,7 +527,7 @@ class _ListApprovalLawyerScreenState extends State<ListApprovalLawyerScreen> {
 
   // ============================================================
   Widget _buildLawyerCard(Map<dynamic, dynamic> lawyer) {
-    final lawyerId = (lawyer['_id'] ?? lawyer['id'] ?? '').toString();
+    final lawyer_id = (lawyer['_id'] ?? lawyer['id'] ?? '').toString();
     final lawyerName =
         lawyer['username']?.toString() ??
         lawyer['name']?.toString() ??

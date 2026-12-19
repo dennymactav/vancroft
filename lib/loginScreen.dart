@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
@@ -10,6 +11,7 @@ import 'package:vancroft/services.dart/chatService.dart';
 import 'package:vancroft/services.dart/presenceService.dart';
 import 'package:vancroft/services.dart/websocket_service.dart';
 import 'package:vancroft/utilities/inputGuard.dart';
+import 'package:vancroft/utilities/serverClock.dart';
 import '/MainScreen.dart';
 //import '/register.dart';
 import '/utilities/appClient.dart';
@@ -32,6 +34,21 @@ class _LoginScreenState extends State<LoginScreen> {
   final bool _emailVerified = true;
   final ApiClient _api = ApiClient();
   final _formKey = GlobalKey<FormState>();
+  var now;
+
+  /// Timer that ticks every second for real-time expiry countdown
+  Timer? _expiryTimer;
+
+  void getCompareed() {
+    ServerClock.refreshIfStale(); // background, non-blocking
+
+    final n = ServerClock.now();
+    if (!mounted) return;
+    setState(() {
+      now = DateTime(n.year, n.month, n.day, n.hour, n.minute);
+    });
+    //  now = DateTime(n.year, n.month, n.day, n.hour, n.minute);
+  }
 
   Future<void> loginData() async {
     Response<dynamic> response;
@@ -67,7 +84,9 @@ class _LoginScreenState extends State<LoginScreen> {
             context,
             MaterialPageRoute(
               builder: (context) => PaymentScreen(
-                price: widget.lawyerData!['price'],
+                price:
+                    widget.lawyerData!['price'] ??
+                    widget.lawyerData!['lawyer_price'],
                 lawyerData: widget.lawyerData,
               ),
             ),
@@ -80,7 +99,7 @@ class _LoginScreenState extends State<LoginScreen> {
             context,
             MaterialPageRoute(
               builder: (context) => ConsultationChatScreen(
-                lawyerId: '${widget.lawyerData?['id']}',
+                lawyer_id: '${widget.lawyerData?['id']}',
                 lawyerName:
                     widget.lawyerData?['username'] ??
                     widget.lawyerData?['name']?.toString(),

@@ -26,13 +26,13 @@ class ChatWebSocketService {
 
   /// [userId]       my own users.id (the server takes it from the JWT when a token is sent)
   /// [targetUserId] the OTHER person's users.id — used only for online/offline presence
-  /// [clientId] / [lawyerId] the conversation keys; both participants know them,
+  /// [clientId] / [lawyer_id] the conversation keys; both participants know them,
   ///                so the server uses them to put both people in the same room.
   void connect({
     int? userId,
     int? targetUserId,
     int? clientId,
-    int? lawyerId,
+    int? lawyer_id,
     String? chatId,
     String? token,
   }) {
@@ -48,7 +48,7 @@ class ChatWebSocketService {
           'user_id': userId.toString(),
           'target_id': targetUserId.toString(),
           'client_id': clientId.toString(),
-          'lawyer_id': lawyerId.toString(),
+          'lawyer_id': lawyer_id.toString(),
           if (chatId != null) 'chat_id': chatId,
         })
         .disableAutoConnect();
@@ -72,7 +72,7 @@ class ChatWebSocketService {
         'user_id': userId,
         'target_id': targetUserId,
         'client_id': clientId,
-        'lawyer_id': lawyerId,
+        'lawyer_id': lawyer_id,
         'chat_id': chatId,
       });
       // Ask the server whether the other person is online right now

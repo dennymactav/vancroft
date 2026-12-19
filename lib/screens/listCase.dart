@@ -354,7 +354,7 @@ class _ListCaseState extends State<ListCase> {
       context,
       MaterialPageRoute(
         builder: (_) => LawyerDetailScreen(
-          lawyer: lawyer,
+          lawyer: {...lawyer, 'id': lawyer['lawyer_id']},
           // user: user,
         ),
       ),
@@ -847,14 +847,15 @@ class _ListCaseState extends State<ListCase> {
       if (!user.containsKey('token')) {
         Navigator.push(
           context,
-          MaterialPageRoute(builder: (_) => LoginScreen()),
+          MaterialPageRoute(builder: (_) => LoginScreen(lawyerData: lawyer)),
         );
       } else {
         Navigator.push(
           context,
           MaterialPageRoute(
             builder: (_) => ConsultationChatScreen(
-              lawyerId: lawyerId,
+              lawyer_id: lawyerId,
+
               data: user,
               lawyerSpecialty: lawyerName,
               isOnline: online,

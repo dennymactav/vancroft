@@ -414,6 +414,36 @@ class _ChatListScreenState extends State<ChatListScreen> {
     return diff.isNegative ? Duration.zero : diff;
   }
 
+  /// Returns a date-only DateTime (00:00) in WIB.
+  DateTime? _parseDateOnly(dynamic value) {
+    if (value == null) return null;
+
+    DateTime? d;
+    if (value is DateTime) {
+      d = value;
+    } else if (value is String) {
+      final s = value.trim();
+
+      // Plain "yyyy-MM-dd" -> no timezone problem, use as is
+      final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(s);
+      if (m != null) {
+        return DateTime(
+          int.parse(m.group(1)!),
+          int.parse(m.group(2)!),
+          int.parse(m.group(3)!),
+        );
+      }
+
+      d = DateTime.tryParse(s);
+    }
+    if (d == null) return null;
+
+    // UTC timestamp (ends with Z) -> shift to WIB (UTC+7) before taking the day
+    if (d.isUtc) d = d.add(const Duration(hours: 7));
+
+    return DateTime(d.year, d.month, d.day);
+  }
+
   /// true when the current time is past request_time
   /// Converts [d] into the same "zone" as ServerClock.now() (UTC or local)
   /// so comparisons are consistent.
@@ -433,11 +463,8 @@ class _ChatListScreenState extends State<ChatListScreen> {
   }
 
   DateTime? _expiryOf(Map<String, dynamic> chat) {
-    final raw = chat['request_time'] ?? chat['requested_time'];
-
-    var encoder = const JsonEncoder.withIndent('  ');
-    print('expired track: ${encoder.convert(raw)}');
-    print('chat update  ${chat['request_updated_at']}');
+    // request_time = full datetime (client endpoint) OR time only (lawyer endpoint)
+    final raw = chat['request_time'] ?? chat['request_time_only'];
 
     if (raw == null) return null;
 
@@ -536,12 +563,23 @@ class _ChatListScreenState extends State<ChatListScreen> {
       opacity: 0.75,
       child: ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-        onTap: () => _showExpiredPaymentSheet(
-          chat: chat,
-          name: name,
-          avatar: avatar,
-          role: role,
-        ),
+        onTap: () => {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => ChatScreen(
+                chatId: '${chat['id']}',
+                lawyer_id: '${chat['lawyer_id']}',
+                data: chat,
+
+                lawyerName: name,
+                lawyerSpecialty: role,
+                lawyerAvatarUrl: avatar,
+                isOnline: false,
+              ),
+            ),
+          ),
+        },
         leading: CircleAvatar(
           radius: 26,
           backgroundColor: const Color(0xFFE2E8F0),
@@ -983,15 +1021,18 @@ class _ChatListScreenState extends State<ChatListScreen> {
         chat['participantRole'] as String? ?? 'Consultation thread';
     print('title is expired ${chat['request_time']}');
     // --- Expiry validation ---
-    // if (_isExpired(chat) && userData['role'] == 'client') {
-    //   return _buildExpiredTile(
-    //     chat: chat,
-    //     name: participantName,
-    //     avatar: participantAvatar,
-    //     lastMessage: lastMessage,
-    //     role: participantRole,
-    //   );
-    // }
+    if (_isExpired(chat) && userData['role'] == 'client') {
+      return InkWell(
+        onTap: () {},
+        child: _buildExpiredTile(
+          chat: chat,
+          name: participantName,
+          avatar: participantAvatar,
+          lastMessage: lastMessage,
+          role: participantRole,
+        ),
+      );
+    }
 
     final remaining = _remainingTime(chat);
     final bool isExpiringSoon =
@@ -1069,7 +1110,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
                 //   MaterialPageRoute(
                 //     builder: (_) => ChatScreen(
                 //       chatId: '${chat['id']}',
-                //       lawyerId: '${chat['lawyer_id']}',
+                //       lawyer_id: '${chat['lawyer_id']}',
                 //       data: chat,
 
                 //       lawyerName: participantName,
@@ -1084,7 +1125,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
                   MaterialPageRoute(
                     builder: (_) => ChatScreen(
                       chatId: '${chat['id']}',
-                      lawyerId: '${chat['lawyer_id']}',
+                      lawyer_id: '${chat['lawyer_id']}',
                       data: chat,
 
                       lawyerName: participantName,

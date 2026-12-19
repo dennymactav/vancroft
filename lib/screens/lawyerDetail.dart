@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 // TODO: adjust this import to the file where ClsColors is defined
@@ -11,35 +13,6 @@ import 'package:vancroft/utilities/formatCurrency.dart';
 import 'package:vancroft/utilities/shared_pref.dart';
 
 // ---------- Model ----------
-class LawyerProfile {
-  final String name;
-  final String specialization;
-  final String? photoUrl;
-  final String price;
-  final int experienceYears;
-  final double rating;
-  final bool isOnline;
-  final bool isPicked;
-  final List<ReviewTag> tags;
-  final String university;
-  final String practiceAt;
-  final String licenseNumber;
-
-  const LawyerProfile({
-    required this.name,
-    required this.specialization,
-    required this.price,
-    required this.experienceYears,
-    required this.rating,
-    required this.university,
-    required this.practiceAt,
-    required this.licenseNumber,
-    this.photoUrl,
-    this.isOnline = true,
-    this.isPicked = false,
-    this.tags = const [],
-  });
-}
 
 class ReviewTag {
   final String label;
@@ -66,15 +39,19 @@ class _LawyerDetailScreenState extends State<LawyerDetailScreen> {
   Future<void> initData() async {
     SharePreferences sprefs = SharePreferences();
     final prefUser = await sprefs.getPrefsUser();
-    print('init data lawyer ${widget.lawyer}');
+    var encoder = JsonEncoder.withIndent('  ');
+
+    final prettyJson = encoder.convert(widget.lawyer);
+
+    print('init data lawyer ${prettyJson}');
     final paymentId = widget.lawyer?['payment_id'];
-    final lawyerId = widget.lawyer?['lawyer_id'] ?? widget.lawyer?['id'];
+    final lawyer_id = widget.lawyer?['lawyer_id'] ?? widget.lawyer?['id'];
     final clientId = prefUser['user']?['id'];
     print('DEBUG lawyer paymentId: $paymentId (${paymentId.runtimeType})');
     if (paymentId != null) {
       try {
         final respayment = await _api.post('/concriege/concriege_data', {
-          'lawyer_id': '$lawyerId',
+          'lawyer_id': '$lawyer_id',
           'client_id': '$clientId',
         });
         //print('respayment ${respayment.data}');
@@ -292,13 +269,21 @@ class _LawyerDetailScreenState extends State<LawyerDetailScreen> {
 
   // ---------- Name / specialization / chips ----------
   Widget _buildNameSection() {
+    final lawyerName =
+        (widget.lawyer?['username'] ??
+                widget.lawyer?['name'] ??
+                widget.lawyer?['lawyer_name'] ??
+                '')
+            .toString()
+            .trim();
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            widget.lawyer?['username'] ?? "",
+            lawyerName,
             style: const TextStyle(
               fontSize: 19,
               fontWeight: FontWeight.w700,
@@ -574,6 +559,22 @@ class _LawyerDetailScreenState extends State<LawyerDetailScreen> {
     );
   }
 
+  String _toSqlTime(TimeOfDay t) =>
+      '${t.hour.toString().padLeft(2, '0')}:'
+      '${t.minute.toString().padLeft(2, '0')}:00';
+
+  bool _toBool(dynamic v) {
+    if (v == null) return false;
+    if (v is bool) return v;
+    if (v is num) return v != 0;
+    final s = v.toString().trim().toLowerCase();
+    return s == 'true' || s == '1' || s == 'online';
+  }
+
+  bool get _isLawyerOnline =>
+      _toBool(widget.lawyer?['isOnline']) ||
+      _toBool(widget.lawyer?['is_online']);
+
   // ---------- Bottom chat button ----------
   Widget _buildChatButton(BuildContext context) {
     return Container(
@@ -618,24 +619,21 @@ class _LawyerDetailScreenState extends State<LawyerDetailScreen> {
                 context,
                 MaterialPageRoute(
                   builder: (context) => ChatScreen(
-                    lawyerId: '${widget.lawyer?['id']}',
-                    isOnline: widget.lawyer?['isOnline'],
-                    // isOnline:
-                    //     widget.lawyer?['isOnline'] == true ||
-                    //     widget.lawyer?['is_online'] == true ||
-                    //     widget.lawyer?['is_online'] == 1 ||
-                    //     widget.lawyer?['is_online'] == '1' ||
-                    //     widget.lawyer?['is_online'] == 'true',
+                    lawyer_id: '${widget.lawyer?['id']}',
+                    isOnline: _isLawyerOnline, // always a real bool now
                     lawyerName:
-                        widget.lawyer?['username'] ??
-                        widget.lawyer?['name']?.toString() ??
-                        widget.lawyer?['lawyer_name']?.toString(),
+                        (widget.lawyer?['username'] ??
+                                widget.lawyer?['name'] ??
+                                widget.lawyer?['lawyer_name'])
+                            ?.toString(),
                     data: {
                       ...?widget.lawyer,
                       'id': widget.lawyer?['id'],
                       'lawyer_id': widget.lawyer?['id'],
                       'request_time': concriegeData['requested_time'],
-                      'client_id': user?['user']?['id'],
+                      'requested_time':
+                          concriegeData['requested_time'], // see below
+                      'client_id': user['user']?['id'],
                       'name':
                           widget.lawyer?['username'] ?? widget.lawyer?['name'],
                     },

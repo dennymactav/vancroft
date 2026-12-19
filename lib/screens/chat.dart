@@ -18,7 +18,7 @@ typedef ConsultationChatScreen = ChatScreen;
 
 class ChatScreen extends StatefulWidget {
   final String? chatId;
-  final String? lawyerId;
+  final String? lawyer_id;
   final String? lawyerName;
   final String? lawyerSpecialty;
   final String? lawyerAvatarUrl;
@@ -28,7 +28,7 @@ class ChatScreen extends StatefulWidget {
   const ChatScreen({
     super.key,
     this.chatId,
-    this.lawyerId,
+    this.lawyer_id,
     this.data,
     this.lawyerName,
     this.lawyerSpecialty,
@@ -170,10 +170,10 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  int get _resolvedLawyerId {
+  int get _resolvedlawyer_id {
     if (lawyer_id > 0) return lawyer_id;
-    if (widget.lawyerId != null && widget.lawyerId!.isNotEmpty) {
-      final parsed = int.tryParse(widget.lawyerId!);
+    if (widget.lawyer_id != null && widget.lawyer_id!.isNotEmpty) {
+      final parsed = int.tryParse(widget.lawyer_id!);
       if (parsed != null && parsed > 0) return parsed;
     }
     final raw = widget.data?['lawyer_id'] ?? widget.data?['id'];
@@ -199,7 +199,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Uses _myRole (set from the saved user), not users['role'] which is
   /// usually null.
   int get _targetUserId =>
-      _myRole == 'lawyer' ? _resolvedClientId : _resolvedLawyerId;
+      _myRole == 'lawyer' ? _resolvedClientId : _resolvedlawyer_id;
 
   // ───────────────────────── Init ─────────────────────────
   Future<void> _initAndStartRealtime() async {
@@ -221,9 +221,7 @@ class _ChatScreenState extends State<ChatScreen> {
       });
     } else {
       setState(() {
-        lawyer_id = toInt(
-          widget.data?['lawyer_id'] ?? widget.data?['id'] ?? widget.lawyerId,
-        );
+        lawyer_id = toInt(widget.data?['lawyer_id'] ?? widget.lawyer_id);
         lawyer_name =
             (widget.data?['name'] ??
                     widget.data?['lawyer_name'] ??
@@ -235,7 +233,7 @@ class _ChatScreenState extends State<ChatScreen> {
       });
     }
 
-    if (lawyer_id == 0) lawyer_id = _resolvedLawyerId;
+    if (lawyer_id == 0) lawyer_id = _resolvedlawyer_id;
     if (client_id == 0) client_id = _resolvedClientId;
 
     _myRole = (userRole ?? 'client').toString();
@@ -289,7 +287,7 @@ class _ChatScreenState extends State<ChatScreen> {
       userId: _myUserId,
       targetUserId: _targetUserId,
       clientId: _resolvedClientId,
-      lawyerId: _resolvedLawyerId,
+      lawyer_id: _resolvedlawyer_id,
       chatId: _activeChatId,
       token: token,
     );
@@ -375,7 +373,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // ───────────────────────── Polling ─────────────────────────
   void _startRealtimePolling() {
     _pollingTimer?.cancel();
-    _pollingTimer = Timer.periodic(const Duration(seconds: 15), (timer) {
+    _pollingTimer = Timer.periodic(const Duration(seconds: 3), (timer) {
       if (!mounted || _expiredNotifier.value) {
         timer.cancel();
         return;
@@ -544,12 +542,12 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     try {
-      final currentLawyerId = lawyer_id > 0 ? lawyer_id : _resolvedLawyerId;
+      final currentlawyer_id = lawyer_id > 0 ? lawyer_id : _resolvedlawyer_id;
       final currentClientId = client_id > 0 ? client_id : _resolvedClientId;
-      if (currentLawyerId == 0 || currentClientId == 0) return;
+      if (currentlawyer_id == 0 || currentClientId == 0) return;
 
       final response = await _api.post('/chatList/messages', {
-        'lawyer_id': currentLawyerId,
+        'lawyer_id': currentlawyer_id,
         'client_id': currentClientId,
         'page': 1,
         'page_size': 50,
@@ -912,10 +910,19 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _isFileItem(Map p) => p['fileUrl'] != null || p['file_url'] != null;
 
   void _onPayPressed() {
+    var encoder = const JsonEncoder.withIndent('  ');
+    print('payment pressed: ${encoder.convert(widget.data!['lawyer_id'])}');
+
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
-        builder: (context) => PaymentScreen(lawyerData: widget.data),
+        builder: (context) => PaymentScreen(
+          lawyerData: {
+            ...?widget.data,
+            'id': widget.data?['lawyer_id'],
+            'lawyer_id': widget.data?['lawyer_id'],
+          },
+        ),
       ),
     );
   }
@@ -1430,13 +1437,10 @@ class _ChatScreenState extends State<ChatScreen> {
       bottomRight: Radius.circular(isMe ? 4 : 16),
     );
 
-    Widget wrap(bool isMe, Widget child) => Column(
-      crossAxisAlignment: isMe
-          ? CrossAxisAlignment.end
-          : CrossAxisAlignment.start,
-      children: [
-        Padding(padding: const EdgeInsets.only(bottom: 6), child: child),
-      ],
+    // WhatsApp style: mine -> right, theirs -> left
+    Widget wrap(bool isMe, Widget child) => Align(
+      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
+      child: Padding(padding: const EdgeInsets.only(bottom: 6), child: child),
     );
 
     final List<Widget> bubbles = [];
@@ -1519,30 +1523,30 @@ class _ChatScreenState extends State<ChatScreen> {
     final String timeStr = (m['time'] ?? '').toString();
 
     return Column(
-      crossAxisAlignment: lastIsMe
-          ? CrossAxisAlignment.end
-          : CrossAxisAlignment.start,
+      crossAxisAlignment:
+          CrossAxisAlignment.stretch, // let each Align decide its side
       children: [
         ...bubbles,
-        if (timeStr.isNotEmpty) ...[
-          const SizedBox(height: 4),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  timeStr,
-                  style: const TextStyle(fontSize: 11, color: Colors.black38),
-                ),
-                if (lastIsMe) ...[
-                  const SizedBox(width: 4),
-                  const Icon(Icons.done_all, size: 14, color: Colors.black38),
+        if (timeStr.isNotEmpty)
+          Align(
+            alignment: lastIsMe ? Alignment.centerRight : Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 2, left: 4, right: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    timeStr,
+                    style: const TextStyle(fontSize: 11, color: Colors.black38),
+                  ),
+                  if (lastIsMe) ...[
+                    const SizedBox(width: 4),
+                    const Icon(Icons.done_all, size: 14, color: Colors.black38),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
-        ],
       ],
     );
   }
